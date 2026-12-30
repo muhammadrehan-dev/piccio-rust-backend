@@ -1018,13 +1018,20 @@ fn test_chess_and_ludo_engines() {
     let u3 = Uuid::new_v4();
 
     // Chess 1v1
-    let mut chess = ChessGame::new(u1, "alice".into(), Some(u2), Some("bob".into()));
+    let mut chess = ChessGame::new(u1, "alice".into(), Some(u2), Some("bob".into()), None);
     assert_eq!(chess.status, "active");
     chess.make_move(u1, "e2e4").unwrap();
     assert_eq!(chess.turn, "black");
     assert!(chess.make_move(u1, "d2d4").is_err()); // not white's turn
     chess.make_move(u2, "e7e5").unwrap();
     assert_eq!(chess.moves.len(), 2);
+
+    // Group Chess invite lock: only invited_user_id can join Seat 2
+    let mut inv_chess = ChessGame::new(u1, "alice".into(), None, None, Some(u2));
+    assert_eq!(inv_chess.invited_user_id, Some(u2));
+    assert!(inv_chess.join(u3, "carol".into()).is_err());
+    inv_chess.join(u2, "bob".into()).unwrap();
+    assert_eq!(inv_chess.status, "active");
 
     // Ludo up to 4 players with preferred team color selection
     let mut ludo = LudoGame::new(u1, "alice".into(), Some("blue"));
@@ -1040,7 +1047,7 @@ fn test_chess_and_ludo_engines() {
     assert!((1..=6).contains(&d));
 
     // Chess waiting cancel & Ludo leave auto-close
-    let mut waiting_chess = ChessGame::new(u1, "alice".into(), None, None);
+    let mut waiting_chess = ChessGame::new(u1, "alice".into(), None, None, None);
     waiting_chess.resign(u1).unwrap();
     assert_eq!(waiting_chess.status, "cancelled");
 

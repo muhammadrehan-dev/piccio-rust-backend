@@ -142,6 +142,7 @@ pub enum ClientFrame {
     ChessCreate {
         recipient_user_id: Option<Uuid>,
         group_id: Option<Uuid>,
+        invited_user_id: Option<Uuid>,
     },
     #[serde(rename = "chess.join")]
     ChessJoin {

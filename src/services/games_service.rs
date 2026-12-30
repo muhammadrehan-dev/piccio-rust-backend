@@ -13,8 +13,9 @@ pub struct ChessGame {
     pub white_username: String,
     pub black_user_id: Option<Uuid>,
     pub black_username: Option<String>,
+    pub invited_user_id: Option<Uuid>,
     pub fen: String,
-    pub status: String, // waiting | active | checkmate | stalemate | draw | resigned
+    pub status: String, // waiting | active | checkmate | stalemate | draw | resigned | cancelled | closed
     pub turn: String,   // white | black
     pub winner_user_id: Option<Uuid>,
     pub last_move: Option<String>,
@@ -22,13 +23,21 @@ pub struct ChessGame {
 }
 
 impl ChessGame {
-    pub fn new(white_user_id: Uuid, white_username: String, opponent_user_id: Option<Uuid>, opponent_username: Option<String>) -> Self {
+    pub fn new(
+        white_user_id: Uuid,
+        white_username: String,
+        opponent_user_id: Option<Uuid>,
+        opponent_username: Option<String>,
+        invited_user_id: Option<Uuid>,
+    ) -> Self {
         let has_opponent = opponent_user_id.is_some();
+        let invited = invited_user_id.filter(|&id| id != white_user_id);
         Self {
             white_user_id,
             white_username,
             black_user_id: opponent_user_id,
             black_username: opponent_username,
+            invited_user_id: invited,
             fen: Fen::default().to_string(),
             status: if has_opponent { "active" } else { "waiting" }.to_string(),
             turn: "white".to_string(),
@@ -41,6 +50,13 @@ impl ChessGame {
     pub fn join(&mut self, user_id: Uuid, username: String) -> Result<(), String> {
         if self.white_user_id == user_id || self.black_user_id == Some(user_id) {
             return Ok(());
+        }
+        if let Some(invited) = self.invited_user_id {
+            if user_id != invited {
+                return Err(
+                    "Only the invited player can join — you can watch as a spectator".to_string(),
+                );
+            }
         }
         if self.black_user_id.is_some() {
             return Err("Chess game already has 2 players".to_string());

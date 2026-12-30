@@ -368,16 +368,16 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   *(Auto-closes to `phase: "closed", players: []` when the last player leaves or all seated players disconnect; `poker.sync` returns `phase: "closed", players: []` when no table is active.)*
   - `poker.transferred` *(broadcast to group)*: `{ "type": "poker.transferred", "group_id": "uuid", "from_user_id": "uuid", "to_user_id": "uuid", "amount": 5000 }`
 
-  10. **1v1 Chess (FIDE-Legal, DM or Group)**
+  10. **1v1 Chess (FIDE-Legal, DM or Group + Optional Invited Opponent)**
   ```json
-  { "type": "chess.create", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "chess.create", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "invited_user_id": "uuid-or-null" }
   { "type": "chess.join", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "chess.move", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "uci": "e2e4" }
   { "type": "chess.resign", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "chess.cancel", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "chess.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   ```
-  Server broadcasts `chess.state` (`{ "type": "chess.state", "group_id": ..., "peer_user_id": ..., "game": { "white_user_id", "black_user_id", "fen", "status": "waiting|active|checkmate|stalemate|draw|resigned|cancelled|closed", "turn": "white|black", "winner_user_id", "last_move", "moves" } }`).
+  Server broadcasts `chess.state` (`{ "type": "chess.state", "group_id": ..., "peer_user_id": ..., "game": { "white_user_id", "black_user_id", "invited_user_id": "uuid-or-null", "fen", "status": "waiting|active|checkmate|stalemate|draw|resigned|cancelled|closed", "turn": "white|black", "winner_user_id", "last_move", "moves" } }`). If `invited_user_id` is set, only that user can join Seat 2 (other group members watch as spectators), and an offline invitee receives a `HIGH`-priority FCM push (`type: "chess_invite"`).
 
   11. **Up to 4-Player Ludo (DM or Group)**
   ```json

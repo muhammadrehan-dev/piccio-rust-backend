@@ -1586,9 +1586,13 @@ async fn handle_client_frame(
         ClientFrame::ChessCreate {
             recipient_user_id,
             group_id,
+            invited_user_id,
         } => {
             let (key, devices) =
                 resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            if let (Some(gid), Some(inv_uid)) = (group_id, invited_user_id) {
+                group_service::require_membership(&state.db, gid, inv_uid).await?;
+            }
             let (opp_id, opp_name) = if let Some(peer_uid) = recipient_user_id {
                 let uname: Option<String> =
                     sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
@@ -1599,7 +1603,13 @@ async fn handle_client_frame(
             } else {
                 (None, None)
             };
-            let game = ChessGame::new(auth.user_id, auth.username.clone(), opp_id, opp_name);
+            let game = ChessGame::new(
+                auth.user_id,
+                auth.username.clone(),
+                opp_id,
+                opp_name,
+                invited_user_id,
+            );
             save_redis_json(state, &key, &game).await?;
             broadcast_chess_state(
                 state,
@@ -1609,6 +1619,19 @@ async fn handle_client_frame(
                 auth.user_id,
                 &game,
             );
+            if let (Some(gid), Some(inv_uid)) = (group_id, invited_user_id) {
+                if inv_uid != auth.user_id && !state.ws_registry.is_user_online(inv_uid) {
+                    let db_clone = state.db.clone();
+                    let push_clone = std::sync::Arc::clone(&state.push_service);
+                    let from_uid = auth.user_id;
+                    let from_uname = auth.username.clone();
+                    tokio::spawn(async move {
+                        push_clone
+                            .send_chess_invite_wakeup(&db_clone, inv_uid, gid, from_uid, &from_uname)
+                            .await;
+                    });
+                }
+            }
         }
         ClientFrame::ChessJoin {
             recipient_user_id,

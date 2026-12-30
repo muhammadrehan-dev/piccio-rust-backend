@@ -201,6 +201,42 @@ impl PushService {
         }
     }
 
+    pub async fn send_chess_invite_wakeup(
+        &self,
+        db: &PgPool,
+        target_user_id: Uuid,
+        group_id: Uuid,
+        from_user_id: Uuid,
+        from_username: &str,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+
+        let tokens: Vec<(Uuid, Option<String>)> =
+            sqlx::query_as("SELECT id, push_token FROM devices WHERE user_id = $1")
+                .bind(target_user_id)
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+
+        for (device_id, maybe_token) in tokens {
+            let Some(push_token) = maybe_token else {
+                continue;
+            };
+            let mut data = HashMap::new();
+            data.insert("type".to_string(), "chess_invite".to_string());
+            data.insert("group_id".to_string(), group_id.to_string());
+            data.insert("from_user_id".to_string(), from_user_id.to_string());
+            data.insert("from_username".to_string(), from_username.to_string());
+
+            match self.send_fcm_data(&push_token, data, "HIGH").await {
+                Ok(()) => tracing::debug!(device_id = %device_id, "FCM chess_invite wakeup sent (200 OK)"),
+                Err(e) => tracing::warn!(error = %e, device_id = %device_id, "Failed to send chess_invite push"),
+            }
+        }
+    }
+
     async fn get_access_token(&self) -> Result<String, String> {
         {
             let guard = self.cached_token.read().await;
