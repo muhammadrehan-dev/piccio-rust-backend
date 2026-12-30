@@ -8,7 +8,10 @@ use uuid::Uuid;
 use crate::{
     error::{AppError, AppResult},
     models::{DeviceKeyBundleDto, OneTimePreKeyDto, SignedPreKeyDto},
-    services::{auth_service::AuthContext, key_service},
+    services::{
+        auth_service::{check_rate_limit, AuthContext},
+        key_service, social_service,
+    },
     state::AppState,
 };
 
@@ -66,9 +69,20 @@ pub async fn upload_bundle(
 
 pub async fn fetch_bundle(
     State(state): State<AppState>,
-    _auth: AuthContext,
+    auth: AuthContext,
     Path(user_id): Path<Uuid>,
 ) -> AppResult<Json<FetchBundleResponse>> {
+    // Prevent PreKey draining: max 10 bundle fetches per minute per target, and 30/min total per caller
+    let pair_key = format!("{}:{}", auth.user_id, user_id);
+    check_rate_limit(&state.redis, "opk_pair", &pair_key, 10, 60).await?;
+    check_rate_limit(&state.redis, "opk_caller", &auth.user_id.to_string(), 30, 60).await?;
+
+    if social_service::is_blocked_either_way(&state.db, auth.user_id, user_id).await? {
+        return Err(AppError::Forbidden(
+            "Cannot fetch keys for blocked user".to_string(),
+        ));
+    }
+
     let devices = key_service::fetch_user_bundles(&state.db, user_id).await?;
     Ok(Json(FetchBundleResponse { user_id, devices }))
 }

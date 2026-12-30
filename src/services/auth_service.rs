@@ -205,3 +205,88 @@ pub async fn check_rate_limit(
 
     Ok(())
 }
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+pub fn generate_totp_secret() -> String {
+    let mut bytes = [0u8; 20];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base32_encode(&bytes)
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut buffer: u32 = 0;
+    let mut bits_left = 0;
+    for &b in data {
+        buffer = (buffer << 8) | (b as u32);
+        bits_left += 8;
+        while bits_left >= 5 {
+            bits_left -= 5;
+            let idx = ((buffer >> bits_left) & 0x1F) as usize;
+            out.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bits_left > 0 {
+        let idx = ((buffer << (5 - bits_left)) & 0x1F) as usize;
+        out.push(BASE32_ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits_left = 0;
+    for ch in s.bytes() {
+        if ch == b'=' || ch == b' ' || ch == b'-' {
+            continue;
+        }
+        let val = match ch.to_ascii_uppercase() {
+            b'A'..=b'Z' => ch.to_ascii_uppercase() - b'A',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | (val as u32);
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            out.push(((buffer >> bits_left) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn totp_code_at(secret_b32: &str, unix_secs: i64) -> Option<String> {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+
+    let key = base32_decode(secret_b32)?;
+    let counter = (unix_secs / 30) as u64;
+    let mut mac = HmacSha1::new_from_slice(&key).ok()?;
+    mac.update(&counter.to_be_bytes());
+    let hash = mac.finalize().into_bytes();
+    let offset = (hash[19] & 0x0F) as usize;
+    let bin_code = (((hash[offset] & 0x7F) as u32) << 24)
+        | ((hash[offset + 1] as u32) << 16)
+        | ((hash[offset + 2] as u32) << 8)
+        | (hash[offset + 3] as u32);
+    Some(format!("{:06}", bin_code % 1_000_000))
+}
+
+pub fn verify_totp_code(secret_b32: &str, code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let now = Utc::now().timestamp();
+    for step in [-30i64, 0, 30] {
+        if let Some(expected) = totp_code_at(secret_b32, now + step) {
+            if expected == trimmed {
+                return true;
+            }
+        }
+    }
+    false
+}

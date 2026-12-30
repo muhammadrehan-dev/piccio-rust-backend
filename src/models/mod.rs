@@ -87,6 +87,7 @@ pub struct GroupMemberDto {
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub role: String,
+    pub poker_chips: i64,
     pub joined_at: DateTime<Utc>,
 }
 

@@ -8,6 +8,7 @@ use crate::ws::protocol::ServerFrame;
 #[derive(Clone)]
 struct DeviceConn {
     conn_id: Uuid,
+    is_background: bool,
     tx: mpsc::UnboundedSender<ServerFrame>,
 }
 
@@ -18,6 +19,8 @@ pub struct ConnectionRegistry {
     presence_subs: DashMap<Uuid, Vec<Uuid>>,
     /// subscriber device_id -> list of target_user_ids (for cleanup on disconnect)
     device_subs: DashMap<Uuid, Vec<Uuid>>,
+    /// user_id -> set of DM peer user_ids they interacted with for games/jam/voice
+    dm_peers: DashMap<Uuid, Vec<Uuid>>,
 }
 
 impl ConnectionRegistry {
@@ -27,6 +30,7 @@ impl ConnectionRegistry {
             user_devices: DashMap::new(),
             presence_subs: DashMap::new(),
             device_subs: DashMap::new(),
+            dm_peers: DashMap::new(),
         }
     }
 
@@ -35,34 +39,39 @@ impl ConnectionRegistry {
         user_id: Uuid,
         device_id: Uuid,
         conn_id: Uuid,
+        is_background: bool,
         tx: mpsc::UnboundedSender<ServerFrame>,
     ) {
         let was_offline = !self.is_user_online(user_id);
-        self.devices.insert(device_id, DeviceConn { conn_id, tx });
-        self.user_devices
-            .entry(user_id)
-            .and_modify(|list| {
-                if !list.contains(&device_id) {
-                    list.push(device_id);
-                }
-            })
-            .or_insert_with(|| vec![device_id]);
+        self.devices.insert(
+            device_id,
+            DeviceConn {
+                conn_id,
+                is_background,
+                tx,
+            },
+        );
+        if !is_background {
+            self.user_devices
+                .entry(user_id)
+                .and_modify(|list| {
+                    if !list.contains(&device_id) {
+                        list.push(device_id);
+                    }
+                })
+                .or_insert_with(|| vec![device_id]);
 
-        if was_offline {
-            self.notify_presence(user_id, true, None);
+            if was_offline {
+                self.notify_presence(user_id, true, None);
+            }
         }
     }
 
     pub fn unregister(&self, user_id: Uuid, device_id: Uuid, conn_id: Uuid) -> bool {
-        let should_remove = self
-            .devices
-            .get(&device_id)
-            .map(|c| c.conn_id == conn_id)
-            .unwrap_or(false);
-
-        if !should_remove {
-            return false;
-        }
+        let was_background = match self.devices.get(&device_id) {
+            Some(c) if c.conn_id == conn_id => c.is_background,
+            _ => return false,
+        };
 
         self.devices.remove(&device_id);
 
@@ -76,6 +85,10 @@ impl ConnectionRegistry {
                     }
                 }
             }
+        }
+
+        if was_background {
+            return false;
         }
 
         let mut went_offline = false;
@@ -165,6 +178,32 @@ impl ConnectionRegistry {
             .unwrap_or(false)
     }
 
+    pub fn track_dm_peer(&self, user_id: Uuid, peer_id: Uuid) {
+        self.dm_peers
+            .entry(user_id)
+            .and_modify(|v| {
+                if !v.contains(&peer_id) {
+                    v.push(peer_id);
+                }
+            })
+            .or_insert_with(|| vec![peer_id]);
+        self.dm_peers
+            .entry(peer_id)
+            .and_modify(|v| {
+                if !v.contains(&user_id) {
+                    v.push(user_id);
+                }
+            })
+            .or_insert_with(|| vec![user_id]);
+    }
+
+    pub fn take_dm_peers(&self, user_id: Uuid) -> Vec<Uuid> {
+        self.dm_peers
+            .remove(&user_id)
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    }
+
     pub fn online_user_count(&self) -> usize {
         self.user_devices.len()
     }
@@ -177,6 +216,24 @@ impl ConnectionRegistry {
         if let Some((_, device_ids)) = self.user_devices.remove(&user_id) {
             for device_id in device_ids {
                 self.devices.remove(&device_id);
+            }
+        }
+    }
+
+    pub fn revoke_device(&self, user_id: Uuid, device_id: Uuid) {
+        if let Some(mut list) = self.user_devices.get_mut(&user_id) {
+            list.retain(|&id| id != device_id);
+        }
+        if let Some((_, conn)) = self.devices.remove(&device_id) {
+            let _ = conn.tx.send(ServerFrame::SessionRevoked {
+                reason: "logged_in_on_new_device".to_string(),
+            });
+        }
+        if let Some((_, targets)) = self.device_subs.remove(&device_id) {
+            for target_uid in targets {
+                if let Some(mut subs) = self.presence_subs.get_mut(&target_uid) {
+                    subs.retain(|&id| id != device_id);
+                }
             }
         }
     }

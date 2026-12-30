@@ -615,6 +615,45 @@ async fn test_health_auth_prekeys_groups_and_calls() {
     assert!(ginfo["delivered_to"].is_array());
     assert!(ginfo["pending"].is_array());
 
+    // Group poker closed-loop 20,000 chip economy & transfer
+    let tr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/groups/{fg_id}/poker/transfer"))
+                .header(header::AUTHORIZATION, format!("Bearer {new_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "to_user_id": bob_id, "amount": 5000 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tr_res.status(), StatusCode::OK);
+    let tr_body = json_body(tr_res).await;
+    assert_eq!(tr_body["from_balance"], 15000);
+    assert_eq!(tr_body["to_balance"], 25000);
+
+    // Overdraft transfer should fail (400)
+    let bad_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/groups/{fg_id}/poker/transfer"))
+                .header(header::AUTHORIZATION, format!("Bearer {new_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "to_user_id": bob_id, "amount": 99999 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tr.status(), StatusCode::BAD_REQUEST);
+
     // Pre-chat relationship check (accepted friends -> can_message: true)
     let rel_ok = app
         .clone()
@@ -706,6 +745,231 @@ async fn test_health_auth_prekeys_groups_and_calls() {
         .unwrap();
     assert_eq!(rev_res.status(), StatusCode::OK);
 
+    // 12b. 2FA TOTP setup, verify, login enforcement, and disable
+    let tfa_setup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/setup")
+                .header(header::AUTHORIZATION, format!("Bearer {new_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tfa_setup.status(), StatusCode::OK);
+    let tfa_body = json_body(tfa_setup).await;
+    let secret = tfa_body["secret"].as_str().unwrap();
+    let code = piccio::services::auth_service::totp_code_at(secret, chrono::Utc::now().timestamp())
+        .unwrap();
+
+    let tfa_verify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/verify")
+                .header(header::AUTHORIZATION, format!("Bearer {new_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tfa_verify.status(), StatusCode::OK);
+
+    // Login without TOTP code should fail with totp_required
+    let login_no_totp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": alice_user,
+                        "password": "StrongPassword123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_no_totp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_body(login_no_totp).await["error"]["code"], "totp_required");
+
+    // Login with valid TOTP code succeeds
+    let login_with_totp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": alice_user,
+                        "password": "StrongPassword123!",
+                        "totp_code": code
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_with_totp.status(), StatusCode::OK);
+    let totp_token = json_body(login_with_totp).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 12d. Music onboarding, play event, like, offline index, and recommendation feed
+    let mp_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/music/profile")
+                .header(header::AUTHORIZATION, format!("Bearer {totp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "favorite_genres": ["Pop", "Lo-Fi"],
+                        "favorite_languages": ["English", "Urdu"],
+                        "favorite_artists": [{ "name": "Arijit Singh", "artwork_url": null }],
+                        "onboarding_completed": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mp_put.status(), StatusCode::OK);
+
+    let play_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/music/events/play")
+                .header(header::AUTHORIZATION, format!("Bearer {totp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "track_id": "YALvuUpY_b0",
+                        "title": "Apna Bana Le",
+                        "artist": "Arijit Singh",
+                        "duration_ms": 262000,
+                        "listened_ms": 240000,
+                        "completed": true,
+                        "skipped": false,
+                        "source": "music_tab"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(play_res.status(), StatusCode::OK);
+
+    let like_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/music/likes")
+                .header(header::AUTHORIZATION, format!("Bearer {totp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "track_id": "YALvuUpY_b0",
+                        "title": "Apna Bana Le",
+                        "artist": "Arijit Singh",
+                        "duration_ms": 262000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(like_res.status(), StatusCode::OK);
+
+    let feed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/music/feed")
+                .header(header::AUTHORIZATION, format!("Bearer {totp_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_res.status(), StatusCode::OK);
+    let feed = json_body(feed_res).await;
+    assert_eq!(feed["onboarding_completed"], true);
+    assert_eq!(feed["stats"]["liked_count"], 1);
+    assert_eq!(feed["stats"]["history_count"], 1);
+    assert_eq!(feed["top_artists"][0]["name"], "Arijit Singh");
+    assert_eq!(feed["listen_again"][0]["track_id"], "YALvuUpY_b0");
+
+    // 12c. QR code login flow (web companion without logging out mobile)
+    let qr_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/qr/session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr_create.status(), StatusCode::OK);
+    let qr_token = json_body(qr_create).await["qr_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let qr_approve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/qr/approve")
+                .header(header::AUTHORIZATION, format!("Bearer {totp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "qr_token": qr_token, "device_name": "Chrome Web" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr_approve.status(), StatusCode::OK);
+
+    let qr_poll = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/auth/qr/status/{qr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr_poll.status(), StatusCode::OK);
+    let qr_auth = json_body(qr_poll).await;
+    assert_eq!(qr_auth["status"], "approved");
+    assert!(qr_auth["access_token"].as_str().unwrap().len() > 20);
+
     // 13. Clean up test users so live DB stays clean
     for uid in [alice_id, bob_id] {
         let del_res = app
@@ -722,4 +986,67 @@ async fn test_health_auth_prekeys_groups_and_calls() {
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::OK);
     }
+}
+
+#[test]
+fn test_poker_table_flow() {
+    use piccio::services::poker_service::PokerTable;
+    let gid = Uuid::new_v4();
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+
+    let mut table = PokerTable::new(gid, u1, "alice".to_string(), 1000);
+    table.join(u2, "bob".to_string(), 1000).unwrap();
+    table.start_hand().unwrap();
+
+    assert_eq!(table.phase, "preflop");
+    assert_eq!(table.pot, 30);
+    assert_eq!(table.players[0].hole.len(), 2);
+    assert_eq!(table.players[1].hole.len(), 2);
+
+    let first_actor = table.turn_user_id().unwrap();
+    table.apply_action(first_actor, "fold", None).unwrap();
+    assert_eq!(table.phase, "showdown");
+    assert_eq!(table.winners.len(), 1);
+}
+
+#[test]
+fn test_chess_and_ludo_engines() {
+    use piccio::services::games_service::{ChessGame, LudoGame};
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    let u3 = Uuid::new_v4();
+
+    // Chess 1v1
+    let mut chess = ChessGame::new(u1, "alice".into(), Some(u2), Some("bob".into()));
+    assert_eq!(chess.status, "active");
+    chess.make_move(u1, "e2e4").unwrap();
+    assert_eq!(chess.turn, "black");
+    assert!(chess.make_move(u1, "d2d4").is_err()); // not white's turn
+    chess.make_move(u2, "e7e5").unwrap();
+    assert_eq!(chess.moves.len(), 2);
+
+    // Ludo up to 4 players with preferred team color selection
+    let mut ludo = LudoGame::new(u1, "alice".into(), Some("blue"));
+    assert_eq!(ludo.players[0].color, "blue");
+    ludo.join(u2, "bob".into(), Some("red")).unwrap();
+    assert_eq!(ludo.players[1].color, "red");
+    assert!(ludo.join(u3, "carol".into(), Some("red")).is_err()); // already taken
+    ludo.join(u3, "carol".into(), None).unwrap();
+    ludo.start(u1).unwrap();
+    assert_eq!(ludo.phase, "playing");
+    assert_eq!(ludo.players.len(), 3);
+    let d = ludo.roll(u1).unwrap();
+    assert!((1..=6).contains(&d));
+
+    // Chess waiting cancel & Ludo leave auto-close
+    let mut waiting_chess = ChessGame::new(u1, "alice".into(), None, None);
+    waiting_chess.resign(u1).unwrap();
+    assert_eq!(waiting_chess.status, "cancelled");
+
+    ludo.leave(u2);
+    assert_eq!(ludo.phase, "playing");
+    ludo.leave(u3);
+    assert_eq!(ludo.phase, "closed");
+    assert!(ludo.players.is_empty());
 }

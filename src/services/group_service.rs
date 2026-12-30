@@ -103,7 +103,7 @@ pub async fn require_admin(db: &PgPool, group_id: Uuid, user_id: Uuid) -> AppRes
 pub async fn get_group_members(db: &PgPool, group_id: Uuid) -> AppResult<Vec<GroupMemberDto>> {
     let members = sqlx::query_as::<_, GroupMemberDto>(
         r#"
-        SELECT gm.user_id, u.username, u.display_name, u.avatar_url, gm.role, gm.joined_at
+        SELECT gm.user_id, u.username, u.display_name, u.avatar_url, gm.role, gm.poker_chips, gm.joined_at
         FROM group_members gm
         JOIN users u ON u.id = gm.user_id
         WHERE gm.group_id = $1

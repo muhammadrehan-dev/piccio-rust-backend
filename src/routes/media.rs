@@ -17,11 +17,12 @@ use uuid::Uuid;
 use crate::{
     error::{AppError, AppResult},
     models::{PublicUser, User},
-    services::auth_service::AuthContext,
+    services::auth_service::{check_rate_limit, AuthContext},
     state::AppState,
 };
 
 pub const MAX_AVATAR_BYTES: usize = 512 * 1024;
+const MAX_ACTIVE_MEDIA_BYTES_PER_USER: i64 = 100 * 1024 * 1024; // 100 MB active quota per user
 
 #[derive(Debug, Serialize)]
 pub struct MediaUploadResponse {
@@ -43,6 +44,21 @@ pub async fn upload_encrypted_media(
             "Media exceeds max size of {} bytes",
             state.config.max_media_bytes
         )));
+    }
+
+    check_rate_limit(&state.redis, "media_upload", &auth.user_id.to_string(), 20, 300).await?;
+
+    let used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM media_objects WHERE uploader_user_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    if used_bytes + (body.len() as i64) > MAX_ACTIVE_MEDIA_BYTES_PER_USER {
+        return Err(AppError::RateLimited(
+            "Active encrypted media storage quota (100 MB) exceeded".to_string(),
+        ));
     }
 
     let media_id = Uuid::new_v4();

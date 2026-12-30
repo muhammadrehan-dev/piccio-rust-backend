@@ -5,6 +5,7 @@ pub mod groups;
 pub mod health;
 pub mod keys;
 pub mod media;
+pub mod music;
 pub mod social;
 pub mod ws;
 
@@ -31,6 +32,13 @@ fn v1_router() -> Router<AppState> {
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/2fa/status", get(auth::totp_status))
+        .route("/auth/2fa/setup", post(auth::totp_setup))
+        .route("/auth/2fa/verify", post(auth::totp_verify))
+        .route("/auth/2fa/disable", post(auth::totp_disable))
+        .route("/auth/qr/session", post(auth::qr_create_session))
+        .route("/auth/qr/status/:qr_token", get(auth::qr_poll_status))
+        .route("/auth/qr/approve", post(auth::qr_approve))
         .route("/auth/me", get(auth::me).put(auth::update_me))
         .route(
             "/auth/me/avatar",
@@ -89,6 +97,10 @@ fn v1_router() -> Router<AppState> {
             "/groups/:group_id/messages/:message_id/info",
             get(groups::get_group_message_info),
         )
+        .route(
+            "/groups/:group_id/poker/transfer",
+            post(groups::transfer_poker_chips),
+        )
         // Calls (1:1 TURN + Multi-party LiveKit SFU)
         .route("/calls/ice-servers", get(calls::ice_servers))
         .route("/calls/group-token", post(calls::group_call_token))
@@ -101,4 +113,14 @@ fn v1_router() -> Router<AppState> {
         .route("/admin/analytics", get(admin::get_analytics))
         .route("/admin/users", get(admin::list_users))
         .route("/admin/users/:user_id", delete(admin::delete_user))
+        // Music Taste, Library & Recommendations (metadata only)
+        .route("/music/profile", get(music::get_profile).put(music::update_profile))
+        .route("/music/events/play", post(music::record_play_event))
+        .route("/music/history", get(music::list_history).delete(music::clear_history))
+        .route("/music/history/:id", delete(music::delete_history_item))
+        .route("/music/likes", get(music::list_likes).post(music::like_track))
+        .route("/music/likes/:track_id", delete(music::unlike_track))
+        .route("/music/offline", get(music::list_offline).post(music::save_offline_meta))
+        .route("/music/offline/:track_id", delete(music::delete_offline_meta))
+        .route("/music/feed", get(music::get_feed))
 }

@@ -49,7 +49,10 @@ impl Config {
 
         let stun_urls = split_csv(&env::var("STUN_URLS").unwrap_or_else(|_| "stun:stun.l.google.com:19302".to_string()));
         let turn_urls = split_csv(&env::var("TURN_URLS").unwrap_or_default());
-        let turn_shared_secret = env::var("TURN_SHARED_SECRET").unwrap_or_default();
+        let turn_shared_secret = env::var("TURN_SHARED_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "TURN_SHARED_SECRET must be set and non-empty".to_string())?;
         let turn_ttl_seconds = env::var("TURN_TTL_SECONDS")
             .unwrap_or_else(|_| "43200".to_string())
             .parse::<u64>()
@@ -57,9 +60,14 @@ impl Config {
 
         let livekit_url =
             env::var("LIVEKIT_URL").unwrap_or_else(|_| "ws://localhost:7880".to_string());
-        let livekit_api_key = env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".to_string());
-        let livekit_api_secret =
-            env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".to_string());
+        let livekit_api_key = env::var("LIVEKIT_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "LIVEKIT_API_KEY must be set and non-empty".to_string())?;
+        let livekit_api_secret = env::var("LIVEKIT_API_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "LIVEKIT_API_SECRET must be set and non-empty".to_string())?;
 
         let media_storage_dir = env::var("MEDIA_STORAGE_DIR")
             .unwrap_or_else(|_| "/var/www/piccio/storage/media".to_string());
@@ -83,7 +91,9 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let admin_api_key = env::var("ADMIN_API_KEY")
-            .unwrap_or_else(|_| "piccio-dev-admin-key".to_string());
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "ADMIN_API_KEY must be set and non-empty".to_string())?;
 
         Ok(Self {
             app_host,

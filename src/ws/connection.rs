@@ -4,12 +4,509 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    services::{auth_service::AuthContext, group_service, message_service, social_service},
+    services::{
+        auth_service::AuthContext,
+        games_service::{ChessGame, LudoGame},
+        group_service, message_service,
+        poker_service::PokerTable,
+        social_service,
+    },
     state::AppState,
-    ws::protocol::{ClientFrame, ServerFrame},
+    ws::protocol::{ClientFrame, JamTrack, ServerFrame, VoiceParticipant},
 };
 
-pub async fn handle_socket(socket: WebSocket, state: AppState, auth: AuthContext) {
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct StoredJamState {
+    host_user_id: Uuid,
+    track: Option<JamTrack>,
+    is_playing: bool,
+    position_ms: i64,
+    updated_at_ms: i64,
+    queue: Vec<JamTrack>,
+}
+
+impl StoredJamState {
+    fn current_position(&self, now_ms: i64) -> i64 {
+        if self.is_playing {
+            (self.position_ms + (now_ms - self.updated_at_ms).max(0)).max(0)
+        } else {
+            self.position_ms.max(0)
+        }
+    }
+}
+
+async fn resolve_jam_room(
+    state: &AppState,
+    auth: &AuthContext,
+    recipient_user_id: Option<Uuid>,
+    group_id: Option<Uuid>,
+) -> crate::error::AppResult<(String, Vec<(Uuid, Uuid)>)> {
+    if let Some(gid) = group_id {
+        group_service::require_membership(&state.db, gid, auth.user_id).await?;
+        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT d.user_id, d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+        )
+        .bind(gid)
+        .fetch_all(&state.db)
+        .await?;
+        return Ok((format!("jam:group:{gid}"), devices));
+    }
+    if let Some(peer_uid) = recipient_user_id {
+        social_service::check_can_message(&state.db, auth.user_id, peer_uid).await?;
+        state.ws_registry.track_dm_peer(auth.user_id, peer_uid);
+        let (a, b) = if auth.user_id < peer_uid {
+            (auth.user_id, peer_uid)
+        } else {
+            (peer_uid, auth.user_id)
+        };
+        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT user_id, id FROM devices WHERE user_id = $1 OR user_id = $2",
+        )
+        .bind(auth.user_id)
+        .bind(peer_uid)
+        .fetch_all(&state.db)
+        .await?;
+        return Ok((format!("jam:dm:{a}:{b}"), devices));
+    }
+    Err(crate::error::AppError::Validation(
+        "Either recipient_user_id or group_id is required for jam".to_string(),
+    ))
+}
+
+async fn broadcast_poker_state(state: &AppState, table: &PokerTable) {
+    let devices: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+    )
+    .bind(table.group_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let frame = ServerFrame::PokerState {
+        group_id: table.group_id,
+        phase: table.phase.clone(),
+        pot: table.pot,
+        current_bet: table.current_bet,
+        turn_user_id: table.turn_user_id(),
+        community: table.community.clone(),
+        players: table.public_players(),
+        winners: table.winners.clone(),
+        winning_hand: table.winning_hand.clone(),
+    };
+
+    for (dev_id,) in devices {
+        state.ws_registry.send_to_device(dev_id, frame.clone());
+    }
+}
+
+async fn send_poker_hands(state: &AppState, table: &PokerTable) {
+    for p in &table.players {
+        if !p.hole.is_empty() {
+            state.ws_registry.send_to_user(
+                p.user_id,
+                ServerFrame::PokerHand {
+                    group_id: table.group_id,
+                    cards: p.hole.clone(),
+                },
+            );
+        }
+    }
+}
+
+async fn load_poker_table(state: &AppState, group_id: Uuid) -> crate::error::AppResult<Option<PokerTable>> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis error: {e}")))?;
+    let raw: Option<String> = redis::cmd("GET")
+        .arg(format!("poker:group:{group_id}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap_or(None);
+    Ok(raw.and_then(|s| serde_json::from_str::<PokerTable>(&s).ok()))
+}
+
+async fn get_member_chips(db: &sqlx::PgPool, group_id: Uuid, user_id: Uuid) -> crate::error::AppResult<i64> {
+    let chips: i64 = sqlx::query_scalar(
+        "SELECT poker_chips FROM group_members WHERE group_id = $1 AND user_id = $2",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok(chips)
+}
+
+async fn sync_table_chips_to_db(db: &sqlx::PgPool, table: &PokerTable) -> crate::error::AppResult<()> {
+    for p in &table.players {
+        sqlx::query(
+            "UPDATE group_members SET poker_chips = $3 WHERE group_id = $1 AND user_id = $2",
+        )
+        .bind(table.group_id)
+        .bind(p.user_id)
+        .bind(p.chips)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn resolve_room_prefix(
+    state: &AppState,
+    auth: &AuthContext,
+    prefix: &str,
+    recipient_user_id: Option<Uuid>,
+    group_id: Option<Uuid>,
+) -> crate::error::AppResult<(String, Vec<(Uuid, Uuid)>)> {
+    if let Some(gid) = group_id {
+        group_service::require_membership(&state.db, gid, auth.user_id).await?;
+        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT d.user_id, d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+        )
+        .bind(gid)
+        .fetch_all(&state.db)
+        .await?;
+        return Ok((format!("{prefix}:group:{gid}"), devices));
+    }
+    if let Some(peer_uid) = recipient_user_id {
+        social_service::check_can_message(&state.db, auth.user_id, peer_uid).await?;
+        state.ws_registry.track_dm_peer(auth.user_id, peer_uid);
+        let (a, b) = if auth.user_id < peer_uid {
+            (auth.user_id, peer_uid)
+        } else {
+            (peer_uid, auth.user_id)
+        };
+        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT user_id, id FROM devices WHERE user_id = $1 OR user_id = $2",
+        )
+        .bind(auth.user_id)
+        .bind(peer_uid)
+        .fetch_all(&state.db)
+        .await?;
+        return Ok((format!("{prefix}:dm:{a}:{b}"), devices));
+    }
+    Err(crate::error::AppError::Validation(
+        "Either recipient_user_id or group_id is required".to_string(),
+    ))
+}
+
+async fn load_redis_json<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    key: &str,
+) -> crate::error::AppResult<Option<T>> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis error: {e}")))?;
+    let raw: Option<String> = redis::cmd("GET")
+        .arg(key)
+        .query_async(&mut conn)
+        .await
+        .unwrap_or(None);
+    Ok(raw.and_then(|s| serde_json::from_str::<T>(&s).ok()))
+}
+
+async fn save_redis_json<T: serde::Serialize>(
+    state: &AppState,
+    key: &str,
+    val: &T,
+) -> crate::error::AppResult<()> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis error: {e}")))?;
+    let json_str = serde_json::to_string(val)
+        .map_err(|e| crate::error::AppError::Internal(format!("Serialize error: {e}")))?;
+    let _: () = redis::cmd("SET")
+        .arg(key)
+        .arg(json_str)
+        .arg("EX")
+        .arg(14400)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis SET error: {e}")))?;
+    Ok(())
+}
+
+async fn del_redis_key(state: &AppState, key: &str) {
+    if let Ok(mut conn) = state.redis.get().await {
+        let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+    }
+}
+
+async fn cleanup_user_rooms_on_disconnect(state: &AppState, user_id: Uuid) {
+    // 1. Group rooms
+    let group_ids: Vec<(Uuid,)> =
+        sqlx::query_as("SELECT group_id FROM group_members WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+
+    for (gid,) in group_ids {
+        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT d.user_id, d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+        )
+        .bind(gid)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        // Poker: if user was seated and no seated player remains online -> close & broadcast
+        if let Ok(Some(mut table)) = load_poker_table(state, gid).await {
+            if table.players.iter().any(|p| p.user_id == user_id) {
+                let any_online = table
+                    .players
+                    .iter()
+                    .any(|p| p.user_id != user_id && state.ws_registry.is_user_online(p.user_id));
+                if !any_online {
+                    let _ = sync_table_chips_to_db(&state.db, &table).await;
+                    del_redis_key(state, &format!("poker:group:{gid}")).await;
+                    table.phase = "closed".to_string();
+                    table.players.clear();
+                    broadcast_poker_state(state, &table).await;
+                }
+            }
+        }
+
+        // Chess (group): if user was a player and neither player is online -> close
+        let chess_key = format!("chess:group:{gid}");
+        if let Ok(Some(mut cg)) = load_redis_json::<ChessGame>(state, &chess_key).await {
+            let is_player = cg.white_user_id == user_id || cg.black_user_id == Some(user_id);
+            if is_player {
+                let white_on = state.ws_registry.is_user_online(cg.white_user_id);
+                let black_on = cg
+                    .black_user_id
+                    .map(|id| state.ws_registry.is_user_online(id))
+                    .unwrap_or(false);
+                if !white_on && !black_on {
+                    del_redis_key(state, &chess_key).await;
+                    cg.status = "closed".to_string();
+                    broadcast_chess_state(state, &devices, Some(gid), None, user_id, &cg);
+                }
+            }
+        }
+
+        // Ludo (group): if user was a player and no player remains online -> close
+        let ludo_key = format!("ludo:group:{gid}");
+        if let Ok(Some(mut lg)) = load_redis_json::<LudoGame>(state, &ludo_key).await {
+            if lg.players.iter().any(|p| p.user_id == user_id) {
+                let any_on = lg
+                    .players
+                    .iter()
+                    .any(|p| p.user_id != user_id && state.ws_registry.is_user_online(p.user_id));
+                if !any_on {
+                    del_redis_key(state, &ludo_key).await;
+                    lg.phase = "closed".to_string();
+                    lg.players.clear();
+                    broadcast_ludo_state(state, &devices, Some(gid), None, user_id, &lg);
+                }
+            }
+        }
+
+        // Jam (group): if no group member remains online -> stop jam
+        let jam_key = format!("jam:group:{gid}");
+        if let Ok(Some(mut jam)) = load_redis_json::<StoredJamState>(state, &jam_key).await {
+            let any_member_on = devices
+                .iter()
+                .any(|(uid, _)| *uid != user_id && state.ws_registry.is_user_online(*uid));
+            if !any_member_on {
+                del_redis_key(state, &jam_key).await;
+                jam.is_playing = false;
+                jam.track = None;
+                broadcast_jam_state(
+                    state,
+                    &devices,
+                    Some(gid),
+                    None,
+                    user_id,
+                    &jam,
+                    false,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+        }
+
+        // Voice (group): remove disconnected user
+        let voice_key = format!("voice:group:{gid}");
+        if let Ok(Some(mut parts)) = load_redis_json::<Vec<VoiceParticipant>>(state, &voice_key).await {
+            let before = parts.len();
+            parts.retain(|p| p.user_id != user_id);
+            if parts.len() != before {
+                if parts.is_empty() {
+                    del_redis_key(state, &voice_key).await;
+                } else {
+                    let _ = save_redis_json(state, &voice_key, &parts).await;
+                }
+                broadcast_voice_state(state, &devices, Some(gid), None, user_id, &parts);
+            }
+        }
+    }
+
+    // 2. 1:1 DM rooms
+    for peer_uid in state.ws_registry.take_dm_peers(user_id) {
+        if state.ws_registry.is_user_online(peer_uid) {
+            continue;
+        }
+        let (a, b) = if user_id < peer_uid {
+            (user_id, peer_uid)
+        } else {
+            (peer_uid, user_id)
+        };
+        del_redis_key(state, &format!("chess:dm:{a}:{b}")).await;
+        del_redis_key(state, &format!("ludo:dm:{a}:{b}")).await;
+        del_redis_key(state, &format!("jam:dm:{a}:{b}")).await;
+        del_redis_key(state, &format!("voice:dm:{a}:{b}")).await;
+    }
+}
+
+fn broadcast_chess_state(
+    state: &AppState,
+    devices: &[(Uuid, Uuid)],
+    group_id: Option<Uuid>,
+    recipient_user_id: Option<Uuid>,
+    sender_user_id: Uuid,
+    game: &ChessGame,
+) {
+    for &(uid, dev_id) in devices {
+        let peer_user_id = if group_id.is_some() {
+            None
+        } else if uid == sender_user_id {
+            recipient_user_id
+        } else {
+            Some(sender_user_id)
+        };
+        state.ws_registry.send_to_device(
+            dev_id,
+            ServerFrame::ChessState {
+                group_id,
+                peer_user_id,
+                game: game.clone(),
+            },
+        );
+    }
+}
+
+fn broadcast_ludo_state(
+    state: &AppState,
+    devices: &[(Uuid, Uuid)],
+    group_id: Option<Uuid>,
+    recipient_user_id: Option<Uuid>,
+    sender_user_id: Uuid,
+    game: &LudoGame,
+) {
+    let turn_user_id = game.turn_user_id();
+    for &(uid, dev_id) in devices {
+        let peer_user_id = if group_id.is_some() {
+            None
+        } else if uid == sender_user_id {
+            recipient_user_id
+        } else {
+            Some(sender_user_id)
+        };
+        state.ws_registry.send_to_device(
+            dev_id,
+            ServerFrame::LudoState {
+                group_id,
+                peer_user_id,
+                turn_user_id,
+                game: game.clone(),
+            },
+        );
+    }
+}
+
+fn broadcast_voice_state(
+    state: &AppState,
+    devices: &[(Uuid, Uuid)],
+    group_id: Option<Uuid>,
+    recipient_user_id: Option<Uuid>,
+    sender_user_id: Uuid,
+    participants: &[VoiceParticipant],
+) {
+    for &(uid, dev_id) in devices {
+        let peer_user_id = if group_id.is_some() {
+            None
+        } else if uid == sender_user_id {
+            recipient_user_id
+        } else {
+            Some(sender_user_id)
+        };
+        state.ws_registry.send_to_device(
+            dev_id,
+            ServerFrame::VoiceState {
+                group_id,
+                peer_user_id,
+                participants: participants.to_vec(),
+            },
+        );
+    }
+}
+
+async fn save_poker_table(state: &AppState, table: &PokerTable) -> crate::error::AppResult<()> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis error: {e}")))?;
+    let json_str = serde_json::to_string(table)
+        .map_err(|e| crate::error::AppError::Internal(format!("Serialize poker error: {e}")))?;
+    let _: () = redis::cmd("SET")
+        .arg(format!("poker:group:{}", table.group_id))
+        .arg(json_str)
+        .arg("EX")
+        .arg(14400)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| crate::error::AppError::Internal(format!("Redis SET error: {e}")))?;
+    Ok(())
+}
+
+fn broadcast_jam_state(
+    state: &AppState,
+    devices: &[(Uuid, Uuid)],
+    group_id: Option<Uuid>,
+    recipient_user_id: Option<Uuid>,
+    sender_user_id: Uuid,
+    jam: &StoredJamState,
+    active: bool,
+    now_ms: i64,
+) {
+    let pos = jam.current_position(now_ms);
+    for &(uid, dev_id) in devices {
+        let peer_user_id = if group_id.is_some() {
+            None
+        } else if uid == sender_user_id {
+            recipient_user_id
+        } else {
+            Some(sender_user_id)
+        };
+        state.ws_registry.send_to_device(
+            dev_id,
+            ServerFrame::JamState {
+                group_id,
+                peer_user_id,
+                host_user_id: jam.host_user_id,
+                active,
+                track: jam.track.clone(),
+                is_playing: jam.is_playing,
+                position_ms: pos,
+                server_time_ms: now_ms,
+                queue: jam.queue.clone(),
+            },
+        );
+    }
+}
+
+pub async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    auth: AuthContext,
+    is_background: bool,
+) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerFrame>();
     let conn_id = Uuid::new_v4();
@@ -24,8 +521,8 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, auth: AuthContext
     // 2. Register this connection so live deliveries route here
     state
         .ws_registry
-        .register(auth.user_id, auth.device_id, conn_id, tx.clone());
-    tracing::info!(user_id = %auth.user_id, device_id = %auth.device_id, conn_id = %conn_id, "WS connected");
+        .register(auth.user_id, auth.device_id, conn_id, is_background, tx.clone());
+    tracing::info!(user_id = %auth.user_id, device_id = %auth.device_id, conn_id = %conn_id, is_background = is_background, "WS connected");
 
     // 3. Catch up any messages inserted during the pre-register DB query without duplicating
     if let Err(e) =
@@ -147,11 +644,13 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, auth: AuthContext
         .ws_registry
         .unregister(auth.user_id, auth.device_id, conn_id);
     let now = chrono::Utc::now();
-    let _ = sqlx::query("UPDATE devices SET last_seen_at = $2 WHERE id = $1")
-        .bind(auth.device_id)
-        .bind(now)
-        .execute(&state.db)
-        .await;
+    if !is_background {
+        let _ = sqlx::query("UPDATE devices SET last_seen_at = $2 WHERE id = $1")
+            .bind(auth.device_id)
+            .bind(now)
+            .execute(&state.db)
+            .await;
+    }
     if went_offline {
         let _ = sqlx::query("UPDATE users SET last_seen_at = $2 WHERE id = $1")
             .bind(auth.user_id)
@@ -161,6 +660,7 @@ pub async fn handle_socket(socket: WebSocket, state: AppState, auth: AuthContext
         state
             .ws_registry
             .notify_presence(auth.user_id, false, Some(now));
+        cleanup_user_rooms_on_disconnect(&state, auth.user_id).await;
     }
     tracing::info!(user_id = %auth.user_id, device_id = %auth.device_id, "WS disconnected");
 }
@@ -293,7 +793,18 @@ async fn handle_client_frame(
         } => {
             let mut message_ids = Vec::new();
             if let Some(gid) = group_id {
-                let role = group_service::require_membership(&state.db, gid, auth.user_id).await?;
+                let role = match group_service::require_membership(&state.db, gid, auth.user_id).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = tx.send(ServerFrame::Error {
+                            message: "You are no longer a member of this group".to_string(),
+                            code: Some("not_group_member".to_string()),
+                            recipient_user_id: None,
+                            group_id: Some(gid),
+                        });
+                        return Ok(());
+                    }
+                };
                 let send_policy: String = sqlx::query_scalar(
                     "SELECT send_message_policy FROM groups WHERE id = $1",
                 )
@@ -357,6 +868,25 @@ async fn handle_client_frame(
                     return Ok(());
                 }
                 if let Some(target_device_id) = recipient_device_id {
+                    let exists: Option<(Uuid,)> = sqlx::query_as(
+                        "SELECT id FROM devices WHERE id = $1 AND user_id = $2",
+                    )
+                    .bind(target_device_id)
+                    .bind(target_user_id)
+                    .fetch_optional(&state.db)
+                    .await?;
+
+                    if exists.is_none() {
+                        let _ = tx.send(ServerFrame::Error {
+                            message: "Recipient device no longer exists; fetch new PreKey bundle"
+                                .to_string(),
+                            code: Some("stale_device".to_string()),
+                            recipient_user_id: Some(target_user_id),
+                            group_id: None,
+                        });
+                        return Ok(());
+                    }
+
                     let id = message_service::deliver_or_queue(
                         &state.db,
                         &state.ws_registry,
@@ -411,7 +941,18 @@ async fn handle_client_frame(
             is_typing,
         } => {
             if let Some(gid) = group_id {
-                let role = group_service::require_membership(&state.db, gid, auth.user_id).await?;
+                let role = match group_service::require_membership(&state.db, gid, auth.user_id).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = tx.send(ServerFrame::Error {
+                            message: "You are no longer a member of this group".to_string(),
+                            code: Some("not_group_member".to_string()),
+                            recipient_user_id: None,
+                            group_id: Some(gid),
+                        });
+                        return Ok(());
+                    }
+                };
                 let send_policy: String = sqlx::query_scalar(
                     "SELECT send_message_policy FROM groups WHERE id = $1",
                 )
@@ -461,7 +1002,18 @@ async fn handle_client_frame(
             sdp_offer,
         } => {
             if let Some(gid) = group_id {
-                let role = group_service::require_membership(&state.db, gid, auth.user_id).await?;
+                let role = match group_service::require_membership(&state.db, gid, auth.user_id).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = tx.send(ServerFrame::Error {
+                            message: "You are no longer a member of this group".to_string(),
+                            code: Some("not_group_member".to_string()),
+                            recipient_user_id: None,
+                            group_id: Some(gid),
+                        });
+                        return Ok(());
+                    }
+                };
                 let send_policy: String = sqlx::query_scalar(
                     "SELECT send_message_policy FROM groups WHERE id = $1",
                 )
@@ -657,6 +1209,735 @@ async fn handle_client_frame(
                         call_id,
                         from_user_id: auth.user_id,
                         group_id: None,
+                    },
+                );
+            }
+        }
+        ClientFrame::CallScreenshare {
+            call_id,
+            target_user_id,
+            group_id,
+            active,
+        } => {
+            if let Some(gid) = group_id {
+                group_service::require_membership(&state.db, gid, auth.user_id).await?;
+                let targets =
+                    group_service::get_group_recipient_devices(&state.db, gid, auth.device_id)
+                        .await?;
+                for (_, device_id) in targets {
+                    state.ws_registry.send_to_device(
+                        device_id,
+                        ServerFrame::CallScreenshare {
+                            call_id,
+                            from_user_id: auth.user_id,
+                            group_id: Some(gid),
+                            active,
+                        },
+                    );
+                }
+            } else if let Some(target_uid) = target_user_id {
+                state.ws_registry.send_to_user(
+                    target_uid,
+                    ServerFrame::CallScreenshare {
+                        call_id,
+                        from_user_id: auth.user_id,
+                        group_id: None,
+                        active,
+                    },
+                );
+            }
+        }
+        ClientFrame::JamStart {
+            recipient_user_id,
+            group_id,
+            track,
+            position_ms,
+        } => {
+            let (room_key, devices) =
+                resolve_jam_room(state, auth, recipient_user_id, group_id).await?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let jam = StoredJamState {
+                host_user_id: auth.user_id,
+                track: Some(track),
+                is_playing: true,
+                position_ms: position_ms.unwrap_or(0).max(0),
+                updated_at_ms: now_ms,
+                queue: vec![],
+            };
+            if let Ok(mut conn) = state.redis.get().await {
+                if let Ok(json_str) = serde_json::to_string(&jam) {
+                    let _: Result<(), _> = redis::cmd("SET")
+                        .arg(&room_key)
+                        .arg(json_str)
+                        .arg("EX")
+                        .arg(14400)
+                        .query_async(&mut conn)
+                        .await;
+                }
+            }
+            broadcast_jam_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &jam,
+                true,
+                now_ms,
+            );
+        }
+        ClientFrame::JamControl {
+            recipient_user_id,
+            group_id,
+            action,
+            position_ms,
+            track,
+        } => {
+            let (room_key, devices) =
+                resolve_jam_room(state, auth, recipient_user_id, group_id).await?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut conn = state.redis.get().await.map_err(|e| {
+                crate::error::AppError::Internal(format!("Redis error: {e}"))
+            })?;
+            let raw: Option<String> = redis::cmd("GET")
+                .arg(&room_key)
+                .query_async(&mut conn)
+                .await
+                .unwrap_or(None);
+
+            let mut jam = raw
+                .and_then(|s| serde_json::from_str::<StoredJamState>(&s).ok())
+                .unwrap_or(StoredJamState {
+                    host_user_id: auth.user_id,
+                    track: None,
+                    is_playing: false,
+                    position_ms: 0,
+                    updated_at_ms: now_ms,
+                    queue: vec![],
+                });
+
+            let mut active = true;
+            let cur_pos = jam.current_position(now_ms);
+            match action.as_str() {
+                "play" => {
+                    jam.position_ms = position_ms.unwrap_or(cur_pos).max(0);
+                    jam.is_playing = true;
+                    jam.updated_at_ms = now_ms;
+                }
+                "pause" => {
+                    jam.position_ms = position_ms.unwrap_or(cur_pos).max(0);
+                    jam.is_playing = false;
+                    jam.updated_at_ms = now_ms;
+                }
+                "seek" => {
+                    jam.position_ms = position_ms.unwrap_or(cur_pos).max(0);
+                    jam.updated_at_ms = now_ms;
+                }
+                "queue_add" => {
+                    if let Some(t) = track {
+                        jam.queue.push(t);
+                    }
+                }
+                "next" => {
+                    if let Some(t) = track {
+                        jam.track = Some(t);
+                    } else if !jam.queue.is_empty() {
+                        jam.track = Some(jam.queue.remove(0));
+                    }
+                    jam.position_ms = 0;
+                    jam.is_playing = jam.track.is_some();
+                    jam.updated_at_ms = now_ms;
+                }
+                "stop" => {
+                    active = false;
+                    jam.is_playing = false;
+                    jam.track = None;
+                    jam.queue.clear();
+                    let _: Result<(), _> = redis::cmd("DEL")
+                        .arg(&room_key)
+                        .query_async(&mut conn)
+                        .await;
+                }
+                _ => {
+                    return Err(crate::error::AppError::Validation(
+                        "Invalid jam action".to_string(),
+                    ));
+                }
+            }
+
+            if active {
+                if let Ok(json_str) = serde_json::to_string(&jam) {
+                    let _: Result<(), _> = redis::cmd("SET")
+                        .arg(&room_key)
+                        .arg(json_str)
+                        .arg("EX")
+                        .arg(14400)
+                        .query_async(&mut conn)
+                        .await;
+                }
+            }
+
+            broadcast_jam_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &jam,
+                active,
+                now_ms,
+            );
+        }
+        ClientFrame::JamSync {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (room_key, _) =
+                resolve_jam_room(state, auth, recipient_user_id, group_id).await?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let raw: Option<String> = if let Ok(mut conn) = state.redis.get().await {
+                redis::cmd("GET")
+                    .arg(&room_key)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(None)
+            } else {
+                None
+            };
+
+            if let Some(jam) = raw.and_then(|s| serde_json::from_str::<StoredJamState>(&s).ok()) {
+                let pos = jam.current_position(now_ms);
+                let _ = tx.send(ServerFrame::JamState {
+                    group_id,
+                    peer_user_id: if group_id.is_some() { None } else { recipient_user_id },
+                    host_user_id: jam.host_user_id,
+                    active: true,
+                    track: jam.track,
+                    is_playing: jam.is_playing,
+                    position_ms: pos,
+                    server_time_ms: now_ms,
+                    queue: jam.queue,
+                });
+            } else {
+                let _ = tx.send(ServerFrame::JamState {
+                    group_id,
+                    peer_user_id: if group_id.is_some() { None } else { recipient_user_id },
+                    host_user_id: auth.user_id,
+                    active: false,
+                    track: None,
+                    is_playing: false,
+                    position_ms: 0,
+                    server_time_ms: now_ms,
+                    queue: vec![],
+                });
+            }
+        }
+        ClientFrame::PokerCreate {
+            group_id,
+            starting_chips: _,
+        } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            let chips = get_member_chips(&state.db, group_id, auth.user_id).await?;
+            if chips <= 0 {
+                return Err(crate::error::AppError::Validation(
+                    "You have 0 chips in this group; ask a member to send you chips".to_string(),
+                ));
+            }
+            let table = PokerTable::new(
+                group_id,
+                auth.user_id,
+                auth.username.clone(),
+                chips,
+            );
+            save_poker_table(state, &table).await?;
+            broadcast_poker_state(state, &table).await;
+        }
+        ClientFrame::PokerJoin {
+            group_id,
+            starting_chips: _,
+        } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            let chips = get_member_chips(&state.db, group_id, auth.user_id).await?;
+            let mut table = load_poker_table(state, group_id).await?.ok_or_else(|| {
+                crate::error::AppError::NotFound("No active poker table in group".to_string())
+            })?;
+            table
+                .join(auth.user_id, auth.username.clone(), chips)
+                .map_err(crate::error::AppError::Validation)?;
+            save_poker_table(state, &table).await?;
+            broadcast_poker_state(state, &table).await;
+        }
+        ClientFrame::PokerStart { group_id } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            let mut table = load_poker_table(state, group_id).await?.ok_or_else(|| {
+                crate::error::AppError::NotFound("No active poker table in group".to_string())
+            })?;
+            // Refresh each seated player's stack from DB before dealing
+            for p in &mut table.players {
+                if let Ok(db_chips) = get_member_chips(&state.db, group_id, p.user_id).await {
+                    p.chips = db_chips;
+                }
+            }
+            table
+                .start_hand()
+                .map_err(crate::error::AppError::Validation)?;
+            sync_table_chips_to_db(&state.db, &table).await?;
+            save_poker_table(state, &table).await?;
+            send_poker_hands(state, &table).await;
+            broadcast_poker_state(state, &table).await;
+        }
+        ClientFrame::PokerAction {
+            group_id,
+            action,
+            amount,
+        } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            let mut table = load_poker_table(state, group_id).await?.ok_or_else(|| {
+                crate::error::AppError::NotFound("No active poker table in group".to_string())
+            })?;
+            table
+                .apply_action(auth.user_id, &action, amount)
+                .map_err(crate::error::AppError::Validation)?;
+            if table.phase == "showdown" {
+                sync_table_chips_to_db(&state.db, &table).await?;
+            }
+            save_poker_table(state, &table).await?;
+            broadcast_poker_state(state, &table).await;
+        }
+        ClientFrame::PokerLeave { group_id } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            if let Some(mut table) = load_poker_table(state, group_id).await? {
+                if !matches!(table.phase.as_str(), "waiting" | "showdown")
+                    && table.turn_user_id() == Some(auth.user_id)
+                {
+                    let _ = table.apply_action(auth.user_id, "fold", None);
+                }
+                sync_table_chips_to_db(&state.db, &table).await?;
+                table.players.retain(|p| p.user_id != auth.user_id);
+                if table.players.is_empty() {
+                    del_redis_key(state, &format!("poker:group:{group_id}")).await;
+                    table.phase = "closed".to_string();
+                    table.pot = 0;
+                    table.current_bet = 0;
+                    broadcast_poker_state(state, &table).await;
+                } else {
+                    save_poker_table(state, &table).await?;
+                    broadcast_poker_state(state, &table).await;
+                }
+            }
+        }
+        ClientFrame::PokerSync { group_id } => {
+            group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            if let Some(table) = load_poker_table(state, group_id).await? {
+                if let Some(p) = table.players.iter().find(|p| p.user_id == auth.user_id) {
+                    if !p.hole.is_empty() {
+                        let _ = tx.send(ServerFrame::PokerHand {
+                            group_id,
+                            cards: p.hole.clone(),
+                        });
+                    }
+                }
+                let _ = tx.send(ServerFrame::PokerState {
+                    group_id,
+                    phase: table.phase.clone(),
+                    pot: table.pot,
+                    current_bet: table.current_bet,
+                    turn_user_id: table.turn_user_id(),
+                    community: table.community.clone(),
+                    players: table.public_players(),
+                    winners: table.winners,
+                    winning_hand: table.winning_hand,
+                });
+            } else {
+                let _ = tx.send(ServerFrame::PokerState {
+                    group_id,
+                    phase: "closed".to_string(),
+                    pot: 0,
+                    current_bet: 0,
+                    turn_user_id: None,
+                    community: vec![],
+                    players: vec![],
+                    winners: vec![],
+                    winning_hand: None,
+                });
+            }
+        }
+        ClientFrame::PokerTransfer {
+            group_id,
+            to_user_id,
+            amount,
+        } => {
+            let (from_chips, to_chips) = crate::routes::groups::execute_poker_transfer(
+                state,
+                group_id,
+                auth.user_id,
+                to_user_id,
+                amount,
+            )
+            .await?;
+            let _ = tx.send(ServerFrame::PokerTransferred {
+                group_id,
+                from_user_id: auth.user_id,
+                to_user_id,
+                amount,
+            });
+            let _ = (from_chips, to_chips);
+        }
+        ClientFrame::ChessCreate {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            let (opp_id, opp_name) = if let Some(peer_uid) = recipient_user_id {
+                let uname: Option<String> =
+                    sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+                        .bind(peer_uid)
+                        .fetch_optional(&state.db)
+                        .await?;
+                (Some(peer_uid), uname)
+            } else {
+                (None, None)
+            };
+            let game = ChessGame::new(auth.user_id, auth.username.clone(), opp_id, opp_name);
+            save_redis_json(state, &key, &game).await?;
+            broadcast_chess_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::ChessJoin {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            let mut game: ChessGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No chess game found".to_string()))?;
+            game.join(auth.user_id, auth.username.clone())
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_chess_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::ChessMove {
+            recipient_user_id,
+            group_id,
+            uci,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            let mut game: ChessGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No chess game found".to_string()))?;
+            game.make_move(auth.user_id, &uci)
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_chess_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::ChessResign {
+            recipient_user_id,
+            group_id,
+        }
+        | ClientFrame::ChessCancel {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            let mut game: ChessGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No chess game found".to_string()))?;
+            game.resign(auth.user_id)
+                .map_err(crate::error::AppError::Validation)?;
+            if game.status == "cancelled" {
+                del_redis_key(state, &key).await;
+            } else {
+                save_redis_json(state, &key, &game).await?;
+            }
+            broadcast_chess_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::ChessSync {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, _) =
+                resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            if let Some(game) = load_redis_json::<ChessGame>(state, &key).await? {
+                let _ = tx.send(ServerFrame::ChessState {
+                    group_id,
+                    peer_user_id: if group_id.is_some() { None } else { recipient_user_id },
+                    game,
+                });
+            }
+        }
+        ClientFrame::LudoCreate {
+            recipient_user_id,
+            group_id,
+            color,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game = LudoGame::new(auth.user_id, auth.username.clone(), color.as_deref());
+            if let Some(peer_uid) = recipient_user_id {
+                if let Ok(Some(uname)) =
+                    sqlx::query_scalar::<_, String>("SELECT username FROM users WHERE id = $1")
+                        .bind(peer_uid)
+                        .fetch_optional(&state.db)
+                        .await
+                {
+                    let _ = game.join(peer_uid, uname, None);
+                }
+            }
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoJoin {
+            recipient_user_id,
+            group_id,
+            color,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game: LudoGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
+            game.join(auth.user_id, auth.username.clone(), color.as_deref())
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoStart {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game: LudoGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
+            game.start(auth.user_id)
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoRoll {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game: LudoGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
+            game.roll(auth.user_id)
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoMove {
+            recipient_user_id,
+            group_id,
+            token_index,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game: LudoGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
+            game.move_token(auth.user_id, token_index)
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoLeave {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            if let Some(mut game) = load_redis_json::<LudoGame>(state, &key).await? {
+                game.leave(auth.user_id);
+                if game.phase == "closed" {
+                    del_redis_key(state, &key).await;
+                } else {
+                    save_redis_json(state, &key, &game).await?;
+                }
+                broadcast_ludo_state(
+                    state,
+                    &devices,
+                    group_id,
+                    recipient_user_id,
+                    auth.user_id,
+                    &game,
+                );
+            }
+        }
+        ClientFrame::LudoSync {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, _) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            if let Some(game) = load_redis_json::<LudoGame>(state, &key).await? {
+                let _ = tx.send(ServerFrame::LudoState {
+                    group_id,
+                    peer_user_id: if group_id.is_some() { None } else { recipient_user_id },
+                    turn_user_id: game.turn_user_id(),
+                    game,
+                });
+            }
+        }
+        ClientFrame::VoiceJoin {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "voice", recipient_user_id, group_id).await?;
+            let mut participants: Vec<VoiceParticipant> =
+                load_redis_json(state, &key).await?.unwrap_or_default();
+            if !participants.iter().any(|p| p.user_id == auth.user_id) {
+                participants.push(VoiceParticipant {
+                    user_id: auth.user_id,
+                    username: auth.username.clone(),
+                });
+            }
+            save_redis_json(state, &key, &participants).await?;
+            broadcast_voice_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &participants,
+            );
+        }
+        ClientFrame::VoiceLeave {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "voice", recipient_user_id, group_id).await?;
+            let mut participants: Vec<VoiceParticipant> =
+                load_redis_json(state, &key).await?.unwrap_or_default();
+            participants.retain(|p| p.user_id != auth.user_id);
+            save_redis_json(state, &key, &participants).await?;
+            broadcast_voice_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &participants,
+            );
+        }
+        ClientFrame::VoiceSync {
+            recipient_user_id,
+            group_id,
+        } => {
+            let (key, _) =
+                resolve_room_prefix(state, auth, "voice", recipient_user_id, group_id).await?;
+            let participants: Vec<VoiceParticipant> =
+                load_redis_json(state, &key).await?.unwrap_or_default();
+            let _ = tx.send(ServerFrame::VoiceState {
+                group_id,
+                peer_user_id: if group_id.is_some() { None } else { recipient_user_id },
+                participants,
+            });
+        }
+        ClientFrame::GameChat {
+            recipient_user_id,
+            group_id,
+            game,
+            text,
+        } => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > 300 {
+                return Err(crate::error::AppError::Validation(
+                    "Game chat text must be 1-300 characters".to_string(),
+                ));
+            }
+            let (_, devices) =
+                resolve_room_prefix(state, auth, "gamechat", recipient_user_id, group_id).await?;
+            let at = chrono::Utc::now();
+            for &(uid, dev_id) in &devices {
+                let peer_user_id = if group_id.is_some() {
+                    None
+                } else if uid == auth.user_id {
+                    recipient_user_id
+                } else {
+                    Some(auth.user_id)
+                };
+                state.ws_registry.send_to_device(
+                    dev_id,
+                    ServerFrame::GameChat {
+                        group_id,
+                        peer_user_id,
+                        from_user_id: auth.user_id,
+                        from_username: auth.username.clone(),
+                        game: game.clone(),
+                        text: trimmed.to_string(),
+                        at,
                     },
                 );
             }

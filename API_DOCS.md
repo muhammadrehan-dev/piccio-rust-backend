@@ -53,11 +53,23 @@
   ```
   > Save `device_id`, `access_token`, and `refresh_token` in `flutter_secure_storage`.
 
-  ### Login (Single Active Device)
+  ### Login (Single Active Device + Optional 2FA TOTP)
   `POST /api/v1/auth/login`
 
   Pass `device_id` on subsequent logins from the same device so your existing E2EE keys remain linked to that `device_id`.
+  If 2FA is enabled on the account and `totp_code` is omitted, the server returns `401` with `error.code = "totp_required"` — prompt the user for their 6-digit Authenticator code and resubmit with `"totp_code": "123456"`.
   If you log in with a **new** `device_id` (or omit `device_id`), the server **automatically revokes and deletes all previous devices** for that user, sends `{"type": "session.revoked", "reason": "logged_in_on_new_device"}` over their WebSocket, and rejects their old JWTs/refresh tokens with `401 Unauthorized`.
+
+  ### Two-Factor Authentication (TOTP Authenticator)
+  - `GET /api/v1/auth/2fa/status` (Bearer) → `{ "totp_enabled": true | false }`
+  - `POST /api/v1/auth/2fa/setup` (Bearer) → `{ "secret": "BASE32...", "otpauth_uri": "otpauth://totp/Piccio:..." }`
+  - `POST /api/v1/auth/2fa/verify` (Bearer) → `{ "code": "123456" }` → enables 2FA
+  - `POST /api/v1/auth/2fa/disable` (Bearer) → `{ "password": "...", "code": "123456" }` → disables 2FA
+
+  ### Web Companion QR Code Login (`web.piccio.muhammadrehan-dev.me`)
+  - `POST /api/v1/auth/qr/session` (Public) → `{ "qr_token": "...", "expires_in": 120 }` (Web displays QR `piccio://qr-login?token=<qr_token>`)
+  - `GET /api/v1/auth/qr/status/{qr_token}` (Public) → `{ "status": "pending" }` or one-time `{ "status": "approved", "user": PublicUser, "device_id": "...", "access_token": "...", "refresh_token": "...", "expires_in": 900 }`
+  - `POST /api/v1/auth/qr/approve` (Bearer, from mobile app after scanning QR) → `{ "qr_token": "...", "device_name": "Piccio Web" }` (links web companion without logging out mobile)
   ```json
   {
     "username": "rehan",
@@ -227,6 +239,7 @@
   Connect with:
   `wss://piccio.muhammadrehan-dev.me/ws?token=<access_token>`
   (or header `Authorization: Bearer <access_token>`).
+  Add `&background=true` when connecting from `FirebaseMessagingService` so the user is **not** marked `online` during background FCM wake-ups.
 
   On connect, the server automatically flushes any queued offline messages for your `device_id`.
 
@@ -256,8 +269,20 @@
 #### Zero-Knowledge `message_type` Payloads (Encrypted Inside `ciphertext`)
 To preserve end-to-end encryption, reactions, edits, and deletes are encrypted inside `ciphertext` and sent via `message.send` (so they work over the exact same Signal ratchet, offline queue, and FCM wake-up pipeline):
 
-- **Text / Media** (`message_type: "signal_ciphertext"`):
-  Plaintext JSON before encryption: `{ "text": "Hello", "media": { "media_id": "...", "aes_key": "...", "iv": "...", "mime_type": "..." } }`
+- **Text / Media / Reply / Forward** (`message_type: "signal_ciphertext"`):
+  Plaintext JSON before encryption:
+  ```json
+  {
+    "text": "Hello",
+    "media": { "media_id": "...", "aes_key": "...", "iv": "...", "mime_type": "..." },
+    "reply_to": { "message_id": "<uuid>", "sender_user_id": "<uuid>", "preview": "Quoted text..." },
+    "forwarded": true
+  }
+  ```
+  *(Omit optional fields when unused. When `forwarded: true`, client shows a `"Forwarded"` tag on the bubble.)*
+- **Pin / Unpin Message** (`message_type: "pin"`):
+  Plaintext JSON before encryption: `{ "target_message_id": "<server-msg-uuid>", "action": "pin" | "unpin", "preview": "Pinned message preview...", "expires_at": "optional-iso" }`
+  *(Client stores pinned message ID in local Room DB and renders a pinned banner at the top of the chat; in groups, honor `edit_info_policy` if `"admins"`.)*
 - **Emoji Reaction** (`message_type: "reaction"`):
   Plaintext JSON before encryption: `{ "target_message_id": "<server-msg-uuid>", "emoji": "❤️", "action": "add" | "remove" }`
 - **Edit Message** (`message_type: "edit"`):
@@ -314,7 +339,68 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   { "type": "call.reject", "call_id": "uuid", "target_user_id": "uuid", "reason": "declined" }
   { "type": "call.ice", "call_id": "uuid", "target_user_id": "uuid", "candidate": { "candidate": "...", "sdpMid": "0", "sdpMLineIndex": 0 } }
   { "type": "call.end", "call_id": "uuid", "target_user_id": "uuid", "group_id": null }
+  { "type": "call.screenshare", "call_id": "uuid", "target_user_id": "uuid-or-null", "group_id": "uuid-or-null", "active": true }
   ```
+
+  8. **Music Jamming / Listen Together (1:1 & Group, SimpMusic-style)**
+  ```json
+  { "type": "jam.start", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "track": { "track_id": "yt_video_id", "title": "Song", "artist": "Artist", "artwork_url": "https://...", "duration_ms": 210000 }, "position_ms": 0 }
+  { "type": "jam.control", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "action": "play | pause | seek | queue_add | next | stop", "position_ms": 45000, "track": null }
+  { "type": "jam.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  ```
+  Server broadcasts `jam.state` (`{ "type": "jam.state", "group_id": ..., "peer_user_id": ..., "host_user_id": "...", "active": true, "track": {...}, "is_playing": true, "position_ms": 45000, "server_time_ms": 1735390000000, "queue": [...] }`) so all clients stay synced to the millisecond using `ExoPlayer`/`Media3` + YouTube Music / InnerTube audio resolution on-device.
+
+  9. **Group Texas Hold'em Poker (Closed-Loop 20,000 Chip Economy)**
+  Every group member starts with **20,000** `poker_chips` persisted in that group (`GET /groups/{group_id}` includes `poker_chips` on each member). Wins and losses persist across hands; if a player hits `0` chips, another group member must lend/send them chips (`POST /api/v1/groups/{group_id}/poker/transfer` or WS `poker.transfer`).
+  ```json
+  { "type": "poker.create", "group_id": "uuid" }
+  { "type": "poker.join", "group_id": "uuid" }
+  { "type": "poker.start", "group_id": "uuid" }
+  { "type": "poker.action", "group_id": "uuid", "action": "fold | check | call | raise | all_in", "amount": 60 }
+  { "type": "poker.transfer", "group_id": "uuid", "to_user_id": "uuid", "amount": 5000 }
+  { "type": "poker.leave", "group_id": "uuid" }
+  { "type": "poker.sync", "group_id": "uuid" }
+  ```
+  REST Chip Transfer: `POST /api/v1/groups/{group_id}/poker/transfer` (Bearer) → `{ "to_user_id": "uuid", "amount": 5000 }` → `{ "ok": true, "from_balance": 15000, "to_balance": 25000 }`.
+  Server sends:
+  - `poker.hand` *(privately to each player)*: `{ "type": "poker.hand", "group_id": "uuid", "cards": ["Ah", "Kd"] }`
+  - `poker.state` *(broadcast to group)*: `{ "type": "poker.state", "group_id": "uuid", "phase": "waiting|preflop|flop|turn|river|showdown|closed", "pot": 40, "current_bet": 20, "turn_user_id": "uuid", "community": ["Ts","Jh","Qc"], "players": [{ "user_id": "...", "username": "...", "chips": 19980, "bet": 20, "folded": false, "all_in": false, "hole_cards": null }], "winners": [], "winning_hand": null }`
+  *(Auto-closes to `phase: "closed", players: []` when the last player leaves or all seated players disconnect; `poker.sync` returns `phase: "closed", players: []` when no table is active.)*
+  - `poker.transferred` *(broadcast to group)*: `{ "type": "poker.transferred", "group_id": "uuid", "from_user_id": "uuid", "to_user_id": "uuid", "amount": 5000 }`
+
+  10. **1v1 Chess (FIDE-Legal, DM or Group)**
+  ```json
+  { "type": "chess.create", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "chess.join", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "chess.move", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "uci": "e2e4" }
+  { "type": "chess.resign", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "chess.cancel", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "chess.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  ```
+  Server broadcasts `chess.state` (`{ "type": "chess.state", "group_id": ..., "peer_user_id": ..., "game": { "white_user_id", "black_user_id", "fen", "status": "waiting|active|checkmate|stalemate|draw|resigned|cancelled|closed", "turn": "white|black", "winner_user_id", "last_move", "moves" } }`).
+
+  11. **Up to 4-Player Ludo (DM or Group)**
+  ```json
+  { "type": "ludo.create", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "color": "red | green | yellow | blue (optional)" }
+  { "type": "ludo.join", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "color": "red | green | yellow | blue (optional)" }
+  { "type": "ludo.start", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "ludo.roll", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "ludo.move", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "token_index": 0 }
+  { "type": "ludo.leave", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "ludo.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  ```
+  Server broadcasts `ludo.state` (`{ "type": "ludo.state", "group_id": ..., "peer_user_id": ..., "turn_user_id": "uuid", "game": { "phase": "waiting|playing|finished|closed", "players": [{ "user_id", "username", "color": "red|green|yellow|blue", "start_offset", "tokens": [-1,-1,-1,-1] }], "last_dice", "awaiting_move", "winner_user_id" } }`).
+  *(Token values: `-1` = home base, `0..50` = outer track steps from player's `start_offset`, `51..55` = home stretch, `56` = finished.)*
+
+  12. **In-Game Drop-In Voice Chat & Simple In-Game Chat**
+  ```json
+  { "type": "voice.join", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "voice.leave", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "voice.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
+  { "type": "game.chat", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "game": "poker | chess | ludo", "text": "Nice move!" }
+  ```
+  - Server broadcasts `voice.state` (`{ "type": "voice.state", "group_id": ..., "peer_user_id": ..., "participants": [{ "user_id", "username" }] }`) so players can see who is in voice chat and drop in via `POST /api/v1/calls/group-token` (which now accepts either `group_id` or `peer_user_id` for 1:1/group LiveKit voice).
+  - Server broadcasts `game.chat` (`{ "type": "game.chat", "group_id": ..., "peer_user_id": ..., "from_user_id", "from_username", "game", "text", "at" }`) to all players in the game room.
 
   ### Server → Client Frames
   - `message.sent` (**Single Tick ✓**): `{ "type": "message.sent", "client_msg_id": "...", "message_ids": ["uuid"] }`
@@ -328,7 +414,7 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   - `friend.request`: `{ "type": "friend.request", "request_id": "uuid", "from_user_id": "uuid", "from_username": "...", "from_display_name": "..." }`
   - `friend.accepted`: `{ "type": "friend.accepted", "request_id": "uuid", "by_user_id": "uuid", "by_username": "...", "by_display_name": "..." }`
   - `group.updated`: `{ "type": "group.updated", "group_id": "uuid" }`
-  - `error`: `{ "type": "error", "message": "...", "code": "blocked_by_user | blocked_user | friends_only | group_admins_only", "recipient_user_id": "uuid", "group_id": "uuid" }` *(optional fields omitted when N/A)*
+  - `error`: `{ "type": "error", "message": "...", "code": "blocked_by_user | blocked_user | friends_only | group_admins_only | not_group_member | stale_device", "recipient_user_id": "uuid", "group_id": "uuid" }` *(optional fields omitted when N/A; on `stale_device`, re-fetch `GET /keys/bundle/{recipient_user_id}`, rebuild the Signal session, and resend; on `not_group_member`, disable group chat composer)*
 
   ---
 
@@ -443,3 +529,27 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
     - `from_username`: `"username"`
     - `from_display_name`: `"Display Name"`
     - `from_avatar_url`: `"https://..."` *(optional)*
+
+---
+
+## 8. Synced Music Taste, Library & Personalized Feed (`/api/v1/music/...`)
+
+Metadata-only (zero audio bytes stored on server). All endpoints require `Authorization: Bearer <access_token>`.
+
+- **Onboarding & Taste Profile**:
+  - `GET /api/v1/music/profile` → `{ onboarding_completed, favorite_genres, favorite_languages, favorite_artists, updated_at }`
+  - `PUT /api/v1/music/profile` → `{ favorite_genres, favorite_languages, favorite_artists: [{ name, artwork_url }], onboarding_completed: true }` (seeds artist affinity `>= 10.0`)
+- **Listening Events & History**:
+  - `POST /api/v1/music/events/play` → `{ track_id, title, artist, artwork_url, duration_ms, listened_ms, completed, skipped, source }` (`+2.0` completed, `+0.5` partial >= 20s, `-1.5` skipped)
+  - `GET /api/v1/music/history?limit=50&offset=0` → `{ items, total }`
+  - `DELETE /api/v1/music/history` / `DELETE /api/v1/music/history/{id}`
+- **Liked Songs**:
+  - `GET /api/v1/music/likes?limit=200&offset=0` → `{ items, total }`
+  - `POST /api/v1/music/likes` → `{ track_id, title, artist, artwork_url, duration_ms }` (`+5.0` affinity)
+  - `DELETE /api/v1/music/likes/{track_id}` (`-3.0` affinity)
+- **Offline Saved Metadata Index**:
+  - `GET /api/v1/music/offline` → `{ items }`
+  - `POST /api/v1/music/offline` → `{ track_id, title, artist, artwork_url, duration_ms }`
+  - `DELETE /api/v1/music/offline/{track_id}`
+- **Spotify-Style Personalized Feed**:
+  - `GET /api/v1/music/feed` → `{ onboarding_completed, top_artists, listen_again, quick_picks_seeds, daily_mixes, because_you_listened_to, collaborative_picks, stats }`

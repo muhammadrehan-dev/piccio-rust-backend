@@ -10,8 +10,9 @@ use crate::{
     error::{AppError, AppResult},
     models::{Device, PublicUser, User},
     services::auth_service::{
-        check_rate_limit, create_access_token, generate_refresh_token, hash_password, hash_token,
-        store_refresh_token, verify_password, AuthContext,
+        check_rate_limit, create_access_token, generate_refresh_token, generate_totp_secret,
+        hash_password, hash_token, store_refresh_token, verify_password, verify_totp_code,
+        AuthContext,
     },
     services::social_service,
     state::AppState,
@@ -22,8 +23,8 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
         return ip.trim().to_string();
     }
     if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = fwd.split(',').next() {
-            return first.trim().to_string();
+        if let Some(last) = fwd.split(',').next_back() {
+            return last.trim().to_string();
         }
     }
     "local".to_string()
@@ -42,6 +43,7 @@ pub struct RegisterRequest {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    pub totp_code: Option<String>,
     pub device_id: Option<Uuid>,
     pub device_name: Option<String>,
     pub platform: Option<String>,
@@ -197,6 +199,33 @@ pub async fn login(
         ));
     }
 
+    // Verify 2FA TOTP if enabled on this account
+    let (totp_enabled, totp_secret): (bool, Option<String>) =
+        sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await?;
+
+    if totp_enabled {
+        let Some(ref secret) = totp_secret else {
+            return Err(AppError::Internal("2FA enabled without secret".to_string()));
+        };
+        match req.totp_code.as_deref() {
+            None => {
+                return Err(AppError::TotpRequired(
+                    "2FA authenticator code required".to_string(),
+                ));
+            }
+            Some(code) if !verify_totp_code(secret, code) => {
+                tracing::warn!(username = %username, ip = %client_ip, "Failed login attempt (bad 2FA code)");
+                return Err(AppError::Unauthorized(
+                    "Invalid 2FA authenticator code".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
     let device_id = if let Some(did) = req.device_id {
         let owned: Option<(Uuid,)> =
             sqlx::query_as("SELECT id FROM devices WHERE id = $1 AND user_id = $2")
@@ -240,28 +269,31 @@ pub async fn login(
     )
     .await?;
 
-    // Single active device: revoke & delete all previous devices for this user
-    sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND device_id <> $2 AND revoked_at IS NULL",
-    )
-    .bind(user.id)
-    .bind(device_id)
-    .execute(&state.db)
-    .await?;
-
-    sqlx::query("UPDATE devices SET push_token = NULL WHERE user_id = $1 AND id <> $2")
+    // Single active device per platform class:
+    // - Web login revokes only previous web sessions (keeps mobile + E2EE keys intact)
+    // - Mobile login revokes only previous mobile sessions (keeps web companion intact)
+    let is_web_login = req.platform.as_deref() == Some("web");
+    let old_device_ids: Vec<(Uuid,)> = if is_web_login {
+        sqlx::query_as(
+            "DELETE FROM devices WHERE user_id = $1 AND id <> $2 AND platform = 'web' RETURNING id",
+        )
         .bind(user.id)
         .bind(device_id)
-        .execute(&state.db)
-        .await?;
-
-    sqlx::query("DELETE FROM devices WHERE user_id = $1 AND id <> $2")
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "DELETE FROM devices WHERE user_id = $1 AND id <> $2 AND platform <> 'web' RETURNING id",
+        )
         .bind(user.id)
         .bind(device_id)
-        .execute(&state.db)
-        .await?;
+        .fetch_all(&state.db)
+        .await?
+    };
 
-    state.ws_registry.revoke_other_devices(user.id, device_id);
+    for (old_id,) in old_device_ids {
+        state.ws_registry.revoke_device(user.id, old_id);
+    }
 
     Ok(Json(AuthResponse {
         user: user.into(),
@@ -591,4 +623,261 @@ pub async fn revoke_queued_message(
         "ok": true,
         "purged_from_queue": res.rows_affected() > 0
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TotpCodeRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TotpDisableRequest {
+    pub password: String,
+    pub code: String,
+}
+
+pub async fn totp_status(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> AppResult<Json<serde_json::Value>> {
+    let enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+        .bind(auth.user_id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(serde_json::json!({ "totp_enabled": enabled })))
+}
+
+pub async fn totp_setup(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> AppResult<Json<serde_json::Value>> {
+    let secret = generate_totp_secret();
+    sqlx::query("UPDATE users SET totp_secret = $2, totp_enabled = false WHERE id = $1")
+        .bind(auth.user_id)
+        .bind(&secret)
+        .execute(&state.db)
+        .await?;
+
+    let otpauth_uri = format!(
+        "otpauth://totp/Piccio:{}?secret={}&issuer=Piccio&digits=6&period=30",
+        auth.username, secret
+    );
+
+    Ok(Json(serde_json::json!({
+        "secret": secret,
+        "otpauth_uri": otpauth_uri
+    })))
+}
+
+pub async fn totp_verify(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<TotpCodeRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let secret: Option<String> =
+        sqlx::query_scalar("SELECT totp_secret FROM users WHERE id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&state.db)
+            .await?;
+
+    let secret = secret.ok_or_else(|| {
+        AppError::Validation("Call /auth/2fa/setup before verifying".to_string())
+    })?;
+
+    if !verify_totp_code(&secret, &req.code) {
+        return Err(AppError::Validation("Invalid 2FA code".to_string()));
+    }
+
+    sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+        .bind(auth.user_id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "totp_enabled": true })))
+}
+
+pub async fn totp_disable(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<TotpDisableRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (password_hash, totp_secret, totp_enabled): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT password_hash, totp_secret, totp_enabled FROM users WHERE id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&state.db)
+            .await?;
+
+    if !verify_password(&req.password, &password_hash)? {
+        return Err(AppError::Unauthorized("Invalid password".to_string()));
+    }
+    if totp_enabled {
+        let Some(ref secret) = totp_secret else {
+            return Err(AppError::Internal("2FA enabled without secret".to_string()));
+        };
+        if !verify_totp_code(secret, &req.code) {
+            return Err(AppError::Validation("Invalid 2FA code".to_string()));
+        }
+    }
+
+    sqlx::query("UPDATE users SET totp_enabled = false, totp_secret = NULL WHERE id = $1")
+        .bind(auth.user_id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "totp_enabled": false })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QrApproveRequest {
+    pub qr_token: String,
+    pub device_name: Option<String>,
+}
+
+pub async fn qr_create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<serde_json::Value>> {
+    let client_ip = extract_client_ip(&headers);
+    check_rate_limit(&state.redis, "qr_create", &client_ip, 30, 60).await?;
+
+    let (qr_token, _) = generate_refresh_token();
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis error: {e}")))?;
+
+    let key = format!("qr:{qr_token}");
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg("pending")
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis SET error: {e}")))?;
+
+    Ok(Json(serde_json::json!({
+        "qr_token": qr_token,
+        "expires_in": 120
+    })))
+}
+
+pub async fn qr_poll_status(
+    State(state): State<AppState>,
+    Path(qr_token): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis error: {e}")))?;
+
+    let key = format!("qr:{qr_token}");
+    let val: Option<String> = redis::cmd("GET")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis GET error: {e}")))?;
+
+    let Some(val) = val else {
+        return Err(AppError::NotFound("QR session expired or not found".to_string()));
+    };
+
+    if val == "pending" {
+        return Ok(Json(serde_json::json!({ "status": "pending" })));
+    }
+
+    // One-time pickup: delete from Redis immediately
+    let _: () = redis::cmd("DEL")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .unwrap_or(());
+
+    let parsed: serde_json::Value = serde_json::from_str(&val)
+        .map_err(|e| AppError::Internal(format!("QR payload parse error: {e}")))?;
+    Ok(Json(parsed))
+}
+
+pub async fn qr_approve(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<QrApproveRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut conn = state
+        .redis
+        .get()
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis error: {e}")))?;
+
+    let key = format!("qr:{}", req.qr_token);
+    let val: Option<String> = redis::cmd("GET")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis GET error: {e}")))?;
+
+    if val.as_deref() != Some("pending") {
+        return Err(AppError::NotFound(
+            "QR session expired or already used".to_string(),
+        ));
+    }
+
+    let user = sqlx::query_as::<_, User>(
+        "SELECT id, username, display_name, password_hash, avatar_url, created_at FROM users WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    // Replace any previous web companion session (keep mobile session intact!)
+    let old_web_ids: Vec<(Uuid,)> = sqlx::query_as(
+        "DELETE FROM devices WHERE user_id = $1 AND platform = 'web' RETURNING id",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    for (old_id,) in old_web_ids {
+        state.ws_registry.revoke_device(user.id, old_id);
+    }
+
+    let web_device_id = create_device(
+        &state,
+        user.id,
+        Some(req.device_name.as_deref().unwrap_or("Piccio Web")),
+        Some("web"),
+    )
+    .await?;
+
+    let access_token = create_access_token(user.id, web_device_id, &user.username, &state.config)?;
+    let (refresh_raw, refresh_hash) = generate_refresh_token();
+    store_refresh_token(
+        &state.db,
+        user.id,
+        web_device_id,
+        &refresh_hash,
+        state.config.jwt_refresh_ttl_seconds,
+    )
+    .await?;
+
+    let payload = serde_json::json!({
+        "status": "approved",
+        "user": PublicUser::from(user),
+        "device_id": web_device_id,
+        "access_token": access_token,
+        "refresh_token": refresh_raw,
+        "expires_in": state.config.jwt_access_ttl_seconds
+    });
+
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(payload.to_string())
+        .arg("EX")
+        .arg(30)
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis SET error: {e}")))?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "web_device_id": web_device_id })))
 }

@@ -20,7 +20,8 @@ pub struct IceServersResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct GroupCallTokenRequest {
-    pub group_id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub peer_user_id: Option<Uuid>,
     pub call_type: Option<String>,
 }
 
@@ -47,25 +48,38 @@ pub async fn group_call_token(
     auth: AuthContext,
     Json(req): Json<GroupCallTokenRequest>,
 ) -> AppResult<Json<GroupCallTokenResponse>> {
-    group_service::require_membership(&state.db, req.group_id, auth.user_id).await?;
+    let room_name = if let Some(gid) = req.group_id {
+        group_service::require_membership(&state.db, gid, auth.user_id).await?;
+        let call_id = Uuid::new_v4();
+        let call_type = req.call_type.unwrap_or_else(|| "video".to_string());
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO calls (id, caller_user_id, group_id, call_type, mode, status)
+            VALUES ($1, $2, $3, $4, 'sfu', 'active')
+            "#,
+        )
+        .bind(call_id)
+        .bind(auth.user_id)
+        .bind(gid)
+        .bind(&call_type)
+        .execute(&state.db)
+        .await;
+        format!("piccio-group-{gid}")
+    } else if let Some(peer_uid) = req.peer_user_id {
+        crate::services::social_service::check_can_message(&state.db, auth.user_id, peer_uid).await?;
+        let (a, b) = if auth.user_id < peer_uid {
+            (auth.user_id, peer_uid)
+        } else {
+            (peer_uid, auth.user_id)
+        };
+        format!("piccio-dm-{a}-{b}")
+    } else {
+        return Err(crate::error::AppError::Validation(
+            "Either group_id or peer_user_id is required".to_string(),
+        ));
+    };
 
-    let room_name = format!("piccio-group-{}", req.group_id);
     let token = generate_livekit_token(&state.config, auth.user_id, &auth.username, &room_name)?;
-
-    let call_id = Uuid::new_v4();
-    let call_type = req.call_type.unwrap_or_else(|| "video".to_string());
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO calls (id, caller_user_id, group_id, call_type, mode, status)
-        VALUES ($1, $2, $3, $4, 'sfu', 'active')
-        "#,
-    )
-    .bind(call_id)
-    .bind(auth.user_id)
-    .bind(req.group_id)
-    .bind(&call_type)
-    .execute(&state.db)
-    .await;
 
     Ok(Json(GroupCallTokenResponse {
         livekit_url: state.config.livekit_url.clone(),

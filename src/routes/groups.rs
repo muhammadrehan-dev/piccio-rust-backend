@@ -343,6 +343,10 @@ pub async fn remove_member(
         group_service::require_membership(&state.db, group_id, auth.user_id).await?;
     }
     group_service::remove_member(&state.db, group_id, user_id).await?;
+    state.ws_registry.send_to_user(
+        user_id,
+        crate::ws::protocol::ServerFrame::GroupUpdated { group_id },
+    );
     group_service::broadcast_group_updated(&state.db, &state.ws_registry, group_id).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -453,4 +457,145 @@ pub async fn get_group_message_info(
         delivered_to,
         pending,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PokerTransferRequest {
+    pub to_user_id: Uuid,
+    pub amount: i64,
+}
+
+pub async fn execute_poker_transfer(
+    state: &AppState,
+    group_id: Uuid,
+    from_user_id: Uuid,
+    to_user_id: Uuid,
+    amount: i64,
+) -> AppResult<(i64, i64)> {
+    if amount <= 0 {
+        return Err(AppError::Validation(
+            "Transfer amount must be greater than 0".to_string(),
+        ));
+    }
+    if from_user_id == to_user_id {
+        return Err(AppError::Validation(
+            "Cannot transfer chips to yourself".to_string(),
+        ));
+    }
+
+    group_service::require_membership(&state.db, group_id, from_user_id).await?;
+    group_service::require_membership(&state.db, group_id, to_user_id).await?;
+
+    // Prevent transferring while an active poker hand is mid-flight in this group
+    if let Ok(mut conn) = state.redis.get().await {
+        let raw: Option<String> = redis::cmd("GET")
+            .arg(format!("poker:group:{group_id}"))
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        if let Some(table) =
+            raw.and_then(|s| serde_json::from_str::<crate::services::poker_service::PokerTable>(&s).ok())
+        {
+            if !matches!(table.phase.as_str(), "waiting" | "showdown") {
+                return Err(AppError::Conflict(
+                    "Finish the current poker hand before transferring chips".to_string(),
+                ));
+            }
+        }
+    }
+
+    let mut tx = state.db.begin().await?;
+
+    let deducted: Option<(i64,)> = sqlx::query_as(
+        r#"
+        UPDATE group_members
+        SET poker_chips = poker_chips - $3
+        WHERE group_id = $1 AND user_id = $2 AND poker_chips >= $3
+        RETURNING poker_chips
+        "#,
+    )
+    .bind(group_id)
+    .bind(from_user_id)
+    .bind(amount)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((from_balance,)) = deducted else {
+        return Err(AppError::Validation("Insufficient poker chips".to_string()));
+    };
+
+    let (to_balance,): (i64,) = sqlx::query_as(
+        r#"
+        UPDATE group_members
+        SET poker_chips = poker_chips + $3
+        WHERE group_id = $1 AND user_id = $2
+        RETURNING poker_chips
+        "#,
+    )
+    .bind(group_id)
+    .bind(to_user_id)
+    .bind(amount)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO poker_transfers (id, group_id, from_user_id, to_user_id, amount)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(group_id)
+    .bind(from_user_id)
+    .bind(to_user_id)
+    .bind(amount)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    // Broadcast group.updated & notify recipients so balances refresh immediately
+    group_service::broadcast_group_updated(&state.db, &state.ws_registry, group_id).await;
+    let devices: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+    )
+    .bind(group_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for (dev_id,) in devices {
+        state.ws_registry.send_to_device(
+            dev_id,
+            crate::ws::protocol::ServerFrame::PokerTransferred {
+                group_id,
+                from_user_id,
+                to_user_id,
+                amount,
+            },
+        );
+    }
+
+    Ok((from_balance, to_balance))
+}
+
+pub async fn transfer_poker_chips(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(group_id): Path<Uuid>,
+    Json(req): Json<PokerTransferRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (from_balance, to_balance) = execute_poker_transfer(
+        &state,
+        group_id,
+        auth.user_id,
+        req.to_user_id,
+        req.amount,
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "from_balance": from_balance,
+        "to_balance": to_balance
+    })))
 }

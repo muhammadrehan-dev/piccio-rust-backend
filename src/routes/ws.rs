@@ -15,6 +15,7 @@ use crate::{
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
     pub token: Option<String>,
+    pub background: Option<bool>,
 }
 
 pub async fn ws_handler(
@@ -48,5 +49,6 @@ pub async fn ws_handler(
             "Device session has been revoked".to_string(),
         ));
     }
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, auth)))
+    let is_background = query.background.unwrap_or(false);
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, auth, is_background)))
 }

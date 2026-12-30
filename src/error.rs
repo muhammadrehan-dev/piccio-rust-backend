@@ -14,6 +14,9 @@ pub enum AppError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("totp_required: {0}")]
+    TotpRequired(String),
+
     #[error("forbidden: {0}")]
     Forbidden(String),
 
@@ -38,6 +41,7 @@ impl IntoResponse for AppError {
         let (status, code, message) = match &self {
             AppError::Validation(msg) => (StatusCode::BAD_REQUEST, "validation_error", msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg.clone()),
+            AppError::TotpRequired(msg) => (StatusCode::UNAUTHORIZED, "totp_required", msg.clone()),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg.clone()),

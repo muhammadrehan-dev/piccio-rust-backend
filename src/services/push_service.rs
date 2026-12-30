@@ -113,7 +113,7 @@ impl PushService {
         }
 
         match self.send_fcm_data(&push_token, data, "HIGH").await {
-            Ok(()) => tracing::info!(device_id = %recipient_device_id, "FCM new_message wakeup sent (200 OK)"),
+            Ok(()) => tracing::debug!(device_id = %recipient_device_id, "FCM new_message wakeup sent (200 OK)"),
             Err(e) => tracing::warn!(error = %e, device_id = %recipient_device_id, "Failed to send message wakeup push"),
         }
     }
@@ -152,7 +152,7 @@ impl PushService {
             }
 
             match self.send_fcm_data(&push_token, data, "HIGH").await {
-                Ok(()) => tracing::info!(device_id = %device_id, call_id = %call_id, "FCM incoming_call wakeup sent (200 OK)"),
+                Ok(()) => tracing::debug!(device_id = %device_id, call_id = %call_id, "FCM incoming_call wakeup sent (200 OK)"),
                 Err(e) => tracing::warn!(error = %e, device_id = %device_id, "Failed to send call wakeup push"),
             }
         }
@@ -195,7 +195,7 @@ impl PushService {
             }
 
             match self.send_fcm_data(&push_token, data, "HIGH").await {
-                Ok(()) => tracing::info!(device_id = %device_id, event_type = %event_type, "FCM friend wakeup sent (200 OK)"),
+                Ok(()) => tracing::debug!(device_id = %device_id, event_type = %event_type, "FCM friend wakeup sent (200 OK)"),
                 Err(e) => tracing::warn!(error = %e, device_id = %device_id, event_type = %event_type, "Failed to send friend wakeup push"),
             }
         }
