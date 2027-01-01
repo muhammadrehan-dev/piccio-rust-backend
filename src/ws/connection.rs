@@ -2069,3 +2069,120 @@ async fn handle_client_frame(
     }
     Ok(())
 }
+
+async fn scan_redis_keys(state: &AppState, pattern: &str) -> Vec<String> {
+    let Ok(mut conn) = state.redis.get().await else {
+        return Vec::new();
+    };
+    let mut cursor: u64 = 0;
+    let mut out = Vec::new();
+    loop {
+        let res: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(100)
+            .query_async(&mut conn)
+            .await;
+        match res {
+            Ok((next, batch)) => {
+                out.extend(batch);
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn spawn_turn_timer_enforcer(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+
+            // 1. Enforce Poker turn timers
+            for key in scan_redis_keys(&state, "poker:group:*").await {
+                let Some(gid_str) = key.strip_prefix("poker:group:") else {
+                    continue;
+                };
+                let Ok(gid) = Uuid::parse_str(gid_str) else {
+                    continue;
+                };
+                if let Ok(Some(mut table)) = load_poker_table(&state, gid).await {
+                    if table.expire_turn(now_ms) {
+                        if table.phase == "showdown" {
+                            let _ = sync_table_chips_to_db(&state.db, &table).await;
+                        }
+                        if save_poker_table(&state, &table).await.is_ok() {
+                            broadcast_poker_state(&state, &table).await;
+                        }
+                    }
+                }
+            }
+
+            // 2. Enforce Group Ludo turn timers
+            for key in scan_redis_keys(&state, "ludo:group:*").await {
+                let Some(gid_str) = key.strip_prefix("ludo:group:") else {
+                    continue;
+                };
+                let Ok(gid) = Uuid::parse_str(gid_str) else {
+                    continue;
+                };
+                if let Ok(Some(mut game)) = load_redis_json::<LudoGame>(&state, &key).await {
+                    if game.expire_turn(now_ms) && save_redis_json(&state, &key, &game).await.is_ok()
+                    {
+                        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                            "SELECT gm.user_id, d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+                        )
+                        .bind(gid)
+                        .fetch_all(&state.db)
+                        .await
+                        .unwrap_or_default();
+                        broadcast_ludo_state(
+                            &state,
+                            &devices,
+                            Some(gid),
+                            None,
+                            game.host_user_id,
+                            &game,
+                        );
+                    }
+                }
+            }
+
+            // 3. Enforce DM Ludo turn timers
+            for key in scan_redis_keys(&state, "ludo:dm:*").await {
+                let Some(rest) = key.strip_prefix("ludo:dm:") else {
+                    continue;
+                };
+                let mut parts = rest.split(':');
+                let (Some(a_str), Some(b_str), None) = (parts.next(), parts.next(), parts.next()) else {
+                    continue;
+                };
+                let (Ok(a), Ok(b)) = (Uuid::parse_str(a_str), Uuid::parse_str(b_str)) else {
+                    continue;
+                };
+                if let Ok(Some(mut game)) = load_redis_json::<LudoGame>(&state, &key).await {
+                    if game.expire_turn(now_ms) && save_redis_json(&state, &key, &game).await.is_ok()
+                    {
+                        let devices: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                            "SELECT user_id, id FROM devices WHERE user_id IN ($1, $2)",
+                        )
+                        .bind(a)
+                        .bind(b)
+                        .fetch_all(&state.db)
+                        .await
+                        .unwrap_or_default();
+                        broadcast_ludo_state(&state, &devices, None, Some(b), a, &game);
+                    }
+                }
+            }
+        }
+    });
+}

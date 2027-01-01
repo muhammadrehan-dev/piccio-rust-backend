@@ -243,7 +243,7 @@ pub async fn serve_avatar(
     if stem.is_empty()
         || !stem
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(AppError::NotFound("Avatar not found".to_string()));
     }

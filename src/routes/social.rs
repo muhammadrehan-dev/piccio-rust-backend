@@ -565,6 +565,7 @@ pub struct RelationshipResponse {
     pub is_blocked_by_me: bool,
     pub is_blocked_by_them: bool,
     pub peer_message_policy: String,
+    pub peer_has_active_device: bool,
 }
 
 pub async fn get_relationship(
@@ -620,12 +621,22 @@ pub async fn get_relationship(
         _ => "none".to_string(),
     };
 
+    let peer_has_active_device: bool = sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM devices d JOIN identity_keys ik ON ik.device_id = d.id WHERE d.user_id = $1 LIMIT 1",
+    )
+    .bind(target_user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .is_some();
+
     let (can_message, reason) = if is_blocked_by_me {
         (false, Some("blocked_user".to_string()))
     } else if is_blocked_by_them {
         (false, Some("blocked_by_user".to_string()))
     } else if peer_message_policy == "friends" && friendship_status != "accepted" {
         (false, Some("friends_only".to_string()))
+    } else if !peer_has_active_device {
+        (false, Some("user_logged_out".to_string()))
     } else {
         (true, None)
     };
@@ -638,5 +649,6 @@ pub async fn get_relationship(
         is_blocked_by_me,
         is_blocked_by_them,
         peer_message_policy,
+        peer_has_active_device,
     }))
 }

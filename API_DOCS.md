@@ -438,11 +438,12 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   {
     "user_id": "uuid",
     "can_message": false,
-    "reason": "blocked_by_user | blocked_user | friends_only | null",
+    "reason": "blocked_by_user | blocked_user | friends_only | user_logged_out | null",
     "friendship_status": "none | pending_incoming | pending_outgoing | accepted",
     "is_blocked_by_me": false,
     "is_blocked_by_them": true,
-    "peer_message_policy": "everyone | friends"
+    "peer_message_policy": "everyone | friends",
+    "peer_has_active_device": false
   }
   ```
   - `POST /api/v1/users/{user_id}/block` (Bearer) — blocks user, removes any friendship, blocks 1:1 messages/calls, hides online/last-seen, and blocks group adds.

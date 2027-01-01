@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = format!("{}:{}", config.app_host, config.app_port).parse()?;
     let state = AppState::new(config, db, redis);
+    piccio::ws::connection::spawn_turn_timer_enforcer(state.clone());
     let app = build_app(state);
 
     tracing::info!("Piccio backend listening on {}", addr);

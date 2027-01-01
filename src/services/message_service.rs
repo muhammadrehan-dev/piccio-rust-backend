@@ -322,13 +322,13 @@ pub fn spawn_retention_cleanup(db: PgPool) {
             .await;
 
             let _ = sqlx::query(
-                "DELETE FROM group_message_receipts WHERE created_at < now() - interval '24 hours'",
+                "DELETE FROM group_message_receipts WHERE created_at < now() - interval '30 days'",
             )
             .execute(&db)
             .await;
 
             let _ = sqlx::query(
-                "DELETE FROM message_receipts WHERE created_at < now() - interval '24 hours'",
+                "DELETE FROM message_receipts WHERE created_at < now() - interval '30 days'",
             )
             .execute(&db)
             .await;

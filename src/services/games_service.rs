@@ -430,6 +430,21 @@ impl LudoGame {
         self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
     }
 
+    /// Enforces turn timeout by skipping the current player's turn.
+    pub fn expire_turn(&mut self, now_ms: i64) -> bool {
+        if self.phase != "playing" || self.players.is_empty() {
+            return false;
+        }
+        let Some(deadline) = self.turn_deadline_ms else {
+            return false;
+        };
+        if now_ms < deadline {
+            return false;
+        }
+        self.advance_turn();
+        true
+    }
+
     pub fn leave(&mut self, user_id: Uuid) {
         let was_playing = self.phase == "playing";
         let prev_turn_uid = self.turn_user_id();

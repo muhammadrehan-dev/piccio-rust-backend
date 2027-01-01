@@ -511,20 +511,11 @@ pub async fn logout(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> AppResult<Json<serde_json::Value>> {
-    sqlx::query(
-        r#"
-        UPDATE refresh_tokens
-        SET revoked_at = now()
-        WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL
-        "#,
-    )
-    .bind(auth.user_id)
-    .bind(auth.device_id)
-    .execute(&state.db)
-    .await?;
-
-    sqlx::query("UPDATE devices SET push_token = NULL WHERE id = $1")
+    // Delete the device row (cascades refresh_tokens, identity_keys, prekeys, offline_messages)
+    // so peers see can_message: false (reason: "user_logged_out") until the user logs back in.
+    sqlx::query("DELETE FROM devices WHERE id = $1 AND user_id = $2")
         .bind(auth.device_id)
+        .bind(auth.user_id)
         .execute(&state.db)
         .await?;
 

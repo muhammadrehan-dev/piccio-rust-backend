@@ -271,13 +271,13 @@ async fn test_health_auth_prekeys_groups_and_calls() {
         .unwrap();
     assert_eq!(logout_res.status(), StatusCode::OK);
 
-    // 8. Presence check (online / last seen)
+    // 8. Presence check (online / last seen) & relationship when peer is logged out
     let pres_res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/v1/users/{bob_id}/presence"))
-                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .uri(format!("/api/v1/users/{alice_id}/presence"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -287,6 +287,23 @@ async fn test_health_auth_prekeys_groups_and_calls() {
     let pres = json_body(pres_res).await;
     assert_eq!(pres["is_online"], false);
     assert!(pres["last_seen_at"].is_string());
+
+    let rel_logged_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/users/{alice_id}/relationship"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_logged_out.status(), StatusCode::OK);
+    let rel_json = json_body(rel_logged_out).await;
+    assert_eq!(rel_json["can_message"], false);
+    assert_eq!(rel_json["reason"], "user_logged_out");
+    assert_eq!(rel_json["peer_has_active_device"], false);
 
     // 9. Admin analytics & users
     let admin_key = Config::from_env().unwrap().admin_api_key;
@@ -341,7 +358,7 @@ async fn test_health_auth_prekeys_groups_and_calls() {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/auth/me/avatar")
-                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
                 .header(header::CONTENT_TYPE, "image/jpeg")
                 .body(Body::from(fake_jpeg.clone()))
                 .unwrap(),
@@ -371,7 +388,7 @@ async fn test_health_auth_prekeys_groups_and_calls() {
             Request::builder()
                 .method("DELETE")
                 .uri("/api/v1/auth/me/avatar")
-                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1060,6 +1077,16 @@ fn test_chess_and_ludo_engines() {
     ludo.leave(u3);
     assert_eq!(ludo.phase, "closed");
     assert!(ludo.players.is_empty());
+
+    // Ludo turn timer expiry skips turn
+    let mut ludo_timer = LudoGame::new(u1, "a".into(), None);
+    ludo_timer.join(u2, "b".into(), None).unwrap();
+    ludo_timer.set_ready(u2, true).unwrap();
+    ludo_timer.start(u1).unwrap();
+    assert_eq!(ludo_timer.turn_user_id(), Some(u1));
+    let expired_at = ludo_timer.turn_deadline_ms.unwrap() + 1;
+    assert!(ludo_timer.expire_turn(expired_at));
+    assert_eq!(ludo_timer.turn_user_id(), Some(u2));
 }
 
 #[test]
@@ -1082,7 +1109,9 @@ fn test_poker_leave_turn_order() {
     assert_eq!(table.phase, "preflop");
     assert_eq!(table.turn_user_id(), Some(cur_turn));
 
-    table.remove_player(cur_turn);
+    // Expired turn folds/checks and leaves 1 player -> showdown
+    let deadline = table.turn_deadline_ms.unwrap();
+    assert!(table.expire_turn(deadline + 1));
     assert_eq!(table.phase, "showdown");
     assert_eq!(table.winners.len(), 1);
 }

@@ -510,11 +510,33 @@ impl PokerTable {
     }
 
     pub fn turn_user_id(&self) -> Option<Uuid> {
-        if matches!(self.phase.as_str(), "waiting" | "showdown") {
+        if matches!(self.phase.as_str(), "waiting" | "showdown" | "closed") {
             None
         } else {
             self.players.get(self.turn_index).map(|p| p.user_id)
         }
+    }
+
+    /// Enforces turn timeout: checks if no bet is owed, otherwise folds.
+    pub fn expire_turn(&mut self, now_ms: i64) -> bool {
+        if matches!(self.phase.as_str(), "waiting" | "showdown" | "closed") {
+            return false;
+        }
+        let Some(deadline) = self.turn_deadline_ms else {
+            return false;
+        };
+        if now_ms < deadline {
+            return false;
+        }
+        let Some(uid) = self.turn_user_id() else {
+            return false;
+        };
+        let action = if self.players[self.turn_index].bet_this_round >= self.current_bet {
+            "check"
+        } else {
+            "fold"
+        };
+        self.apply_action(uid, action, None).is_ok()
     }
 
     pub fn public_players(&self) -> Vec<PokerPublicPlayer> {
