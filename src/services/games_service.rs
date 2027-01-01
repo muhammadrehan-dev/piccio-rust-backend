@@ -170,6 +170,8 @@ pub struct LudoPlayer {
     pub start_offset: i32,
     /// -1 = base, 0..=50 = main track steps from start_offset, 51..=55 = home stretch, 56 = finished
     pub tokens: [i32; 4],
+    #[serde(default)]
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +184,8 @@ pub struct LudoGame {
     pub awaiting_move: bool,
     pub consecutive_sixes: u8,
     pub winner_user_id: Option<Uuid>,
+    #[serde(default)]
+    pub turn_deadline_ms: Option<i64>,
 }
 
 impl LudoGame {
@@ -227,12 +231,14 @@ impl LudoGame {
                 color: color.to_string(),
                 start_offset,
                 tokens: [-1, -1, -1, -1],
+                ready: true,
             }],
             turn_index: 0,
             last_dice: None,
             awaiting_move: false,
             consecutive_sixes: 0,
             winner_user_id: None,
+            turn_deadline_ms: None,
         }
     }
 
@@ -264,7 +270,19 @@ impl LudoGame {
             color: color.to_string(),
             start_offset,
             tokens: [-1, -1, -1, -1],
+            ready: false,
         });
+        Ok(())
+    }
+
+    pub fn set_ready(&mut self, user_id: Uuid, ready: bool) -> Result<(), String> {
+        if self.phase != "waiting" {
+            return Err("Ludo game already started".to_string());
+        }
+        let Some(p) = self.players.iter_mut().find(|p| p.user_id == user_id) else {
+            return Err("Join the Ludo lobby first".to_string());
+        };
+        p.ready = ready;
         Ok(())
     }
 
@@ -278,11 +296,15 @@ impl LudoGame {
         if self.players.len() < 2 {
             return Err("Need at least 2 players to start Ludo".to_string());
         }
+        if self.players.iter().any(|p| p.user_id != self.host_user_id && !p.ready) {
+            return Err("All joined players must be ready before starting".to_string());
+        }
         self.phase = "playing".to_string();
         self.turn_index = 0;
         self.last_dice = None;
         self.awaiting_move = false;
         self.consecutive_sixes = 0;
+        self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
         Ok(())
     }
 
@@ -388,12 +410,15 @@ impl LudoGame {
             self.phase = "finished".to_string();
             self.winner_user_id = Some(self.players[p_idx].user_id);
             self.awaiting_move = false;
+            self.turn_deadline_ms = None;
             return Ok(());
         }
 
         self.awaiting_move = false;
         if !bonus_turn {
             self.advance_turn();
+        } else {
+            self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
         }
         Ok(())
     }
@@ -402,24 +427,42 @@ impl LudoGame {
         self.turn_index = (self.turn_index + 1) % self.players.len();
         self.awaiting_move = false;
         self.consecutive_sixes = 0;
+        self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
     }
 
     pub fn leave(&mut self, user_id: Uuid) {
         let was_playing = self.phase == "playing";
-        self.players.retain(|p| p.user_id != user_id);
+        let prev_turn_uid = self.turn_user_id();
+        let Some(pos) = self.players.iter().position(|p| p.user_id == user_id) else {
+            return;
+        };
+        self.players.remove(pos);
         if self.players.is_empty() || (was_playing && self.players.len() < 2) {
             self.phase = "closed".to_string();
             self.players.clear();
             self.awaiting_move = false;
             self.last_dice = None;
+            self.turn_deadline_ms = None;
             return;
         }
         if self.host_user_id == user_id {
             self.host_user_id = self.players[0].user_id;
+            self.players[0].ready = true;
         }
-        if self.turn_index >= self.players.len() {
+        if was_playing {
+            if prev_turn_uid == Some(user_id) {
+                self.turn_index = pos % self.players.len();
+                self.awaiting_move = false;
+                self.last_dice = None;
+                self.consecutive_sixes = 0;
+                self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
+            } else if let Some(t_uid) = prev_turn_uid {
+                if let Some(new_t) = self.players.iter().position(|p| p.user_id == t_uid) {
+                    self.turn_index = new_t;
+                }
+            }
+        } else if self.turn_index >= self.players.len() {
             self.turn_index = 0;
-            self.awaiting_move = false;
         }
     }
 }

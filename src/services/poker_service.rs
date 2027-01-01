@@ -41,6 +41,8 @@ pub struct PokerTable {
     pub dealer_index: usize,
     pub winners: Vec<Uuid>,
     pub winning_hand: Option<String>,
+    #[serde(default)]
+    pub turn_deadline_ms: Option<i64>,
 }
 
 impl PokerTable {
@@ -68,6 +70,7 @@ impl PokerTable {
             dealer_index: 0,
             winners: vec![],
             winning_hand: None,
+            turn_deadline_ms: None,
         }
     }
 
@@ -134,6 +137,7 @@ impl PokerTable {
         self.turn_index = (bb_idx + 1) % n;
         self.deck = deck;
         self.phase = "preflop".to_string();
+        self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
         Ok(())
     }
 
@@ -240,6 +244,7 @@ impl PokerTable {
             self.winners = vec![self.players[winner_idx].user_id];
             self.winning_hand = Some("Opponents folded".to_string());
             self.phase = "showdown".to_string();
+            self.turn_deadline_ms = None;
             return Ok(());
         }
 
@@ -265,6 +270,7 @@ impl PokerTable {
             let p = &self.players[candidate];
             if !p.folded && !p.all_in {
                 self.turn_index = candidate;
+                self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
                 return;
             }
         }
@@ -313,49 +319,194 @@ impl PokerTable {
         self.advance_turn();
     }
 
-    fn resolve_showdown(&mut self) {
-        let mut best_score: Option<(u8, Vec<u8>)> = None;
-        let mut winner_indices = Vec::new();
-        let mut best_label = String::new();
+    pub fn remove_player(&mut self, user_id: Uuid) {
+        let Some(pos) = self.players.iter().position(|p| p.user_id == user_id) else {
+            return;
+        };
 
+        let prev_turn_uid = self.turn_user_id();
+        let prev_dealer_uid = self.players.get(self.dealer_index).map(|p| p.user_id);
+        let in_hand = !matches!(self.phase.as_str(), "waiting" | "showdown" | "closed");
+
+        self.players.remove(pos);
+
+        if self.players.is_empty() {
+            self.phase = "closed".to_string();
+            self.pot = 0;
+            self.current_bet = 0;
+            self.turn_index = 0;
+            self.dealer_index = 0;
+            self.turn_deadline_ms = None;
+            return;
+        }
+
+        if self.host_user_id == user_id {
+            self.host_user_id = self.players[0].user_id;
+        }
+
+        if let Some(d_uid) = prev_dealer_uid {
+            if let Some(new_d) = self.players.iter().position(|p| p.user_id == d_uid) {
+                self.dealer_index = new_d;
+            } else {
+                self.dealer_index = pos % self.players.len();
+            }
+        } else {
+            self.dealer_index = self.dealer_index.min(self.players.len() - 1);
+        }
+
+        if !in_hand {
+            self.turn_index = self.turn_index.min(self.players.len() - 1);
+            return;
+        }
+
+        let active_indices: Vec<usize> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.folded)
+            .map(|(i, _)| i)
+            .collect();
+
+        if active_indices.len() == 1 {
+            let w_idx = active_indices[0];
+            self.players[w_idx].chips += self.pot;
+            self.winners = vec![self.players[w_idx].user_id];
+            self.winning_hand = Some("Opponents left".to_string());
+            self.phase = "showdown".to_string();
+            self.turn_deadline_ms = None;
+            self.turn_index = w_idx;
+            return;
+        }
+
+        if active_indices.is_empty() {
+            self.phase = "showdown".to_string();
+            self.turn_deadline_ms = None;
+            return;
+        }
+
+        if prev_turn_uid != Some(user_id) {
+            if let Some(t_uid) = prev_turn_uid {
+                if let Some(new_t) = self.players.iter().position(|p| p.user_id == t_uid) {
+                    self.turn_index = new_t;
+                }
+            }
+        } else {
+            self.turn_index = pos % self.players.len();
+            if self.players[self.turn_index].folded || self.players[self.turn_index].all_in {
+                self.advance_turn();
+            } else {
+                self.turn_deadline_ms = Some(chrono::Utc::now().timestamp_millis() + 45_000);
+            }
+        }
+
+        let round_done = self
+            .players
+            .iter()
+            .all(|p| p.folded || p.all_in || (p.acted_this_round && p.bet_this_round == self.current_bet));
+        if round_done {
+            self.advance_phase();
+        }
+    }
+
+    fn resolve_showdown(&mut self) {
+        let mut hand_scores: Vec<Option<((u8, Vec<u8>), String)>> = vec![None; self.players.len()];
         for (i, p) in self.players.iter().enumerate() {
-            if p.folded {
+            if !p.folded {
+                let mut seven = p.hole.clone();
+                seven.extend(self.community.iter().cloned());
+                hand_scores[i] = Some(evaluate_best_hand(&seven));
+            }
+        }
+
+        let mut levels: Vec<i64> = self
+            .players
+            .iter()
+            .filter(|p| p.total_bet > 0)
+            .map(|p| p.total_bet)
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+
+        let mut prev_level = 0i64;
+        let mut distributed = 0i64;
+        let mut overall_winners: Vec<Uuid> = Vec::new();
+        let mut best_label: Option<String> = None;
+
+        for level in levels {
+            let slice = level - prev_level;
+            let contributors = self.players.iter().filter(|p| p.total_bet >= level).count() as i64;
+            let sub_pot = slice * contributors;
+            if sub_pot <= 0 {
+                prev_level = level;
                 continue;
             }
-            let mut seven = p.hole.clone();
-            seven.extend(self.community.iter().cloned());
-            let (score, label) = evaluate_best_hand(&seven);
-            match &best_score {
-                None => {
-                    best_score = Some(score);
-                    best_label = label;
-                    winner_indices = vec![i];
+            distributed += sub_pot;
+
+            let mut pot_best: Option<(u8, Vec<u8>)> = None;
+            let mut pot_winners: Vec<usize> = Vec::new();
+            let mut pot_label = String::new();
+
+            for (i, p) in self.players.iter().enumerate() {
+                if p.folded || p.total_bet < level {
+                    continue;
                 }
-                Some(cur) if score > *cur => {
-                    best_score = Some(score);
-                    best_label = label;
-                    winner_indices = vec![i];
+                if let Some((score, label)) = &hand_scores[i] {
+                    match &pot_best {
+                        None => {
+                            pot_best = Some(score.clone());
+                            pot_label = label.clone();
+                            pot_winners = vec![i];
+                        }
+                        Some(cur) if score > cur => {
+                            pot_best = Some(score.clone());
+                            pot_label = label.clone();
+                            pot_winners = vec![i];
+                        }
+                        Some(cur) if score == cur => {
+                            pot_winners.push(i);
+                        }
+                        _ => {}
+                    }
                 }
-                Some(cur) if score == *cur => {
-                    winner_indices.push(i);
+            }
+
+            if !pot_winners.is_empty() {
+                let share = sub_pot / (pot_winners.len() as i64);
+                let rem = sub_pot % (pot_winners.len() as i64);
+                for (k, &idx) in pot_winners.iter().enumerate() {
+                    self.players[idx].chips += share + if k == 0 { rem } else { 0 };
+                    let uid = self.players[idx].user_id;
+                    if !overall_winners.contains(&uid) {
+                        overall_winners.push(uid);
+                    }
                 }
-                _ => {}
+                if best_label.is_none() {
+                    best_label = Some(pot_label);
+                }
+            }
+            prev_level = level;
+        }
+
+        // Any remainder (e.g. from a player who folded & left mid-hand) goes to overall winners
+        let leftover = (self.pot - distributed).max(0);
+        if leftover > 0 && !overall_winners.is_empty() {
+            let winner_indices: Vec<usize> = overall_winners
+                .iter()
+                .filter_map(|uid| self.players.iter().position(|p| p.user_id == *uid))
+                .collect();
+            if !winner_indices.is_empty() {
+                let share = leftover / (winner_indices.len() as i64);
+                let rem = leftover % (winner_indices.len() as i64);
+                for (k, &idx) in winner_indices.iter().enumerate() {
+                    self.players[idx].chips += share + if k == 0 { rem } else { 0 };
+                }
             }
         }
 
-        if !winner_indices.is_empty() {
-            let share = self.pot / (winner_indices.len() as i64);
-            let rem = self.pot % (winner_indices.len() as i64);
-            for (k, &idx) in winner_indices.iter().enumerate() {
-                self.players[idx].chips += share + if k == 0 { rem } else { 0 };
-            }
-            self.winners = winner_indices
-                .iter()
-                .map(|&i| self.players[i].user_id)
-                .collect();
-            self.winning_hand = Some(best_label);
-        }
+        self.winners = overall_winners;
+        self.winning_hand = best_label;
         self.phase = "showdown".to_string();
+        self.turn_deadline_ms = None;
     }
 
     pub fn turn_user_id(&self) -> Option<Uuid> {
@@ -487,5 +638,116 @@ fn score_five(five: &[(u8, u8); 5]) -> ((u8, Vec<u8>), &'static str) {
         [2, 2, 1] => ((2, tie), "Two Pair"),
         [2, 1, 1, 1] => ((1, tie), "One Pair"),
         _ => ((0, ranks), "High Card"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_pot_short_stack_wins_main_big_stacks_contest_side() {
+        let gid = Uuid::new_v4();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let u3 = Uuid::new_v4();
+
+        let mut table = PokerTable::new(gid, u1, "short".into(), 0);
+        table.players = vec![
+            PokerPlayer {
+                user_id: u1,
+                username: "short".into(),
+                chips: 0,
+                bet_this_round: 0,
+                total_bet: 100,
+                folded: false,
+                all_in: true,
+                acted_this_round: true,
+                hole: vec!["As".into(), "Ks".into()],
+            },
+            PokerPlayer {
+                user_id: u2,
+                username: "mid".into(),
+                chips: 0,
+                bet_this_round: 0,
+                total_bet: 300,
+                folded: false,
+                all_in: true,
+                acted_this_round: true,
+                hole: vec!["Ac".into(), "2d".into()],
+            },
+            PokerPlayer {
+                user_id: u3,
+                username: "high".into(),
+                chips: 0,
+                bet_this_round: 0,
+                total_bet: 300,
+                folded: false,
+                all_in: true,
+                acted_this_round: true,
+                hole: vec!["Qd".into(), "Kd".into()],
+            },
+        ];
+        table.pot = 700;
+        table.community = vec![
+            "Qs".into(),
+            "Js".into(),
+            "Ts".into(),
+            "9c".into(),
+            "5h".into(),
+        ];
+        table.resolve_showdown();
+
+        assert_eq!(table.players[0].chips, 300);
+        assert_eq!(table.players[1].chips, 0);
+        assert_eq!(table.players[2].chips, 400);
+        assert!(table.winners.contains(&u1));
+        assert!(table.winners.contains(&u3));
+    }
+
+    #[test]
+    fn split_pot_ties_evenly() {
+        let gid = Uuid::new_v4();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+
+        let mut table = PokerTable::new(gid, u1, "p1".into(), 0);
+        table.players = vec![
+            PokerPlayer {
+                user_id: u1,
+                username: "p1".into(),
+                chips: 0,
+                bet_this_round: 0,
+                total_bet: 250,
+                folded: false,
+                all_in: true,
+                acted_this_round: true,
+                hole: vec!["Ah".into(), "2c".into()],
+            },
+            PokerPlayer {
+                user_id: u2,
+                username: "p2".into(),
+                chips: 0,
+                bet_this_round: 0,
+                total_bet: 250,
+                folded: false,
+                all_in: true,
+                acted_this_round: true,
+                hole: vec!["Ad".into(), "3c".into()],
+            },
+        ];
+        table.pot = 500;
+        table.community = vec![
+            "Ks".into(),
+            "Qs".into(),
+            "Jd".into(),
+            "9h".into(),
+            "7c".into(),
+        ];
+        table.resolve_showdown();
+
+        assert_eq!(table.players[0].chips, 250);
+        assert_eq!(table.players[1].chips, 250);
+        assert_eq!(table.winners.len(), 2);
     }
 }

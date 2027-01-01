@@ -1033,15 +1033,19 @@ fn test_chess_and_ludo_engines() {
     inv_chess.join(u2, "bob".into()).unwrap();
     assert_eq!(inv_chess.status, "active");
 
-    // Ludo up to 4 players with preferred team color selection
+    // Ludo up to 4 players with preferred team color selection + ready lobby
     let mut ludo = LudoGame::new(u1, "alice".into(), Some("blue"));
     assert_eq!(ludo.players[0].color, "blue");
     ludo.join(u2, "bob".into(), Some("red")).unwrap();
     assert_eq!(ludo.players[1].color, "red");
     assert!(ludo.join(u3, "carol".into(), Some("red")).is_err()); // already taken
     ludo.join(u3, "carol".into(), None).unwrap();
+    assert!(ludo.start(u1).is_err()); // players not ready yet
+    ludo.set_ready(u2, true).unwrap();
+    ludo.set_ready(u3, true).unwrap();
     ludo.start(u1).unwrap();
     assert_eq!(ludo.phase, "playing");
+    assert!(ludo.turn_deadline_ms.is_some());
     assert_eq!(ludo.players.len(), 3);
     let d = ludo.roll(u1).unwrap();
     assert!((1..=6).contains(&d));
@@ -1056,4 +1060,196 @@ fn test_chess_and_ludo_engines() {
     ludo.leave(u3);
     assert_eq!(ludo.phase, "closed");
     assert!(ludo.players.is_empty());
+}
+
+#[test]
+fn test_poker_leave_turn_order() {
+    use piccio::services::poker_service::PokerTable;
+    let gid = Uuid::new_v4();
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    let u3 = Uuid::new_v4();
+
+    let mut table = PokerTable::new(gid, u1, "a".into(), 1000);
+    table.join(u2, "b".into(), 1000).unwrap();
+    table.join(u3, "c".into(), 1000).unwrap();
+    table.start_hand().unwrap();
+    assert!(table.turn_deadline_ms.is_some());
+
+    let cur_turn = table.turn_user_id().unwrap();
+    let non_turn = [u1, u2, u3].into_iter().find(|&u| u != cur_turn).unwrap();
+    table.remove_player(non_turn);
+    assert_eq!(table.phase, "preflop");
+    assert_eq!(table.turn_user_id(), Some(cur_turn));
+
+    table.remove_player(cur_turn);
+    assert_eq!(table.phase, "showdown");
+    assert_eq!(table.winners.len(), 1);
+}
+
+#[tokio::test]
+async fn test_v1_security_hardening() {
+    let app = setup_app().await;
+    let suffix = Uuid::new_v4().to_string()[..8].to_string();
+    let uname = format!("sec_{suffix}");
+
+    // Register user
+    let reg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": uname,
+                        "display_name": "Sec User",
+                        "password": "StrongPassword!123",
+                        "device_name": "Phone1",
+                        "platform": "android"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+    let reg_json = json_body(reg).await;
+    let token = reg_json["access_token"].as_str().unwrap().to_string();
+    let refresh_tok = reg_json["refresh_token"].as_str().unwrap().to_string();
+    let user_id = reg_json["user"]["id"].as_str().unwrap().to_string();
+
+    // 1. WS ?token= query param must be rejected (401) over real HTTP/WS upgrade
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app_srv = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_srv).await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req_bytes = format!(
+            "GET /ws?token={token} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req_bytes.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 401"), "Expected 401, got: {head}");
+    }
+
+    // 2. TOTP setup -> verify returns recovery codes -> second totp_setup returns 409 Conflict
+    let setup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/setup")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_res.status(), StatusCode::OK);
+    let setup_json = json_body(setup_res).await;
+    let secret_b32 = setup_json["secret"].as_str().unwrap().to_string();
+    let code = piccio::services::auth_service::totp_code_at(
+        &secret_b32,
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap();
+
+    let verify_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/verify")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_res.status(), StatusCode::OK);
+    let verify_json = json_body(verify_res).await;
+    let recovery_codes = verify_json["recovery_codes"].as_array().unwrap().clone();
+    assert_eq!(recovery_codes.len(), 8);
+
+    // Re-calling totp/setup while enabled must NOT turn off 2FA and must return 409
+    let setup_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/2fa/setup")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_again.status(), StatusCode::CONFLICT);
+
+    // 3. Refresh token rotation & reuse revocation
+    let ref1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/refresh")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "refresh_token": refresh_tok }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ref1.status(), StatusCode::OK);
+
+    // Reusing the old refresh_tok must fail with 401 and revoke the session
+    let ref_reuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/refresh")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "refresh_token": refresh_tok }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ref_reuse.status(), StatusCode::UNAUTHORIZED);
+
+    // Old access token is now invalid because device was deleted
+    let me_after_reuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_after_reuse.status(), StatusCode::UNAUTHORIZED);
+
+    // Cleanup test user
+    let admin_key = std::env::var("ADMIN_KEY").unwrap_or_else(|_| "piccio-dev-admin-key".into());
+    let _ = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/users/{user_id}"))
+                .header("x-admin-key", &admin_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
 }

@@ -58,6 +58,21 @@ pub async fn deliver_or_queue(
     .execute(db)
     .await?;
 
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO message_receipts (message_id, sender_user_id, recipient_user_id, group_id, created_at)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (message_id) DO NOTHING
+        "#,
+    )
+    .bind(message_id)
+    .bind(sender_user_id)
+    .bind(recipient_user_id)
+    .bind(group_id)
+    .bind(created_at)
+    .execute(db)
+    .await;
+
     let pushed_ws = registry.send_to_device(recipient_device_id, frame);
 
     let db_clone = db.clone();
@@ -308,6 +323,12 @@ pub fn spawn_retention_cleanup(db: PgPool) {
 
             let _ = sqlx::query(
                 "DELETE FROM group_message_receipts WHERE created_at < now() - interval '24 hours'",
+            )
+            .execute(&db)
+            .await;
+
+            let _ = sqlx::query(
+                "DELETE FROM message_receipts WHERE created_at < now() - interval '24 hours'",
             )
             .execute(&db)
             .await;

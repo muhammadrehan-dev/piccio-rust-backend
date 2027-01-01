@@ -10,9 +10,9 @@ use crate::{
     error::{AppError, AppResult},
     models::{Device, PublicUser, User},
     services::auth_service::{
-        check_rate_limit, create_access_token, generate_refresh_token, generate_totp_secret,
-        hash_password, hash_token, store_refresh_token, verify_password, verify_totp_code,
-        AuthContext,
+        check_rate_limit, create_access_token, generate_recovery_codes, generate_refresh_token,
+        generate_totp_secret, hash_password, hash_token, store_refresh_token, verify_password,
+        verify_totp_code, AuthContext,
     },
     services::social_service,
     state::AppState,
@@ -44,6 +44,7 @@ pub struct LoginRequest {
     pub username: String,
     pub password: String,
     pub totp_code: Option<String>,
+    pub recovery_code: Option<String>,
     pub device_id: Option<Uuid>,
     pub device_name: Option<String>,
     pub platform: Option<String>,
@@ -199,9 +200,9 @@ pub async fn login(
         ));
     }
 
-    // Verify 2FA TOTP if enabled on this account
-    let (totp_enabled, totp_secret): (bool, Option<String>) =
-        sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = $1")
+    // Verify 2FA TOTP or recovery code if enabled on this account
+    let (totp_enabled, totp_secret, recovery_hashes): (bool, Option<String>, Vec<String>) =
+        sqlx::query_as("SELECT totp_enabled, totp_secret, totp_recovery_hashes FROM users WHERE id = $1")
             .bind(user.id)
             .fetch_one(&state.db)
             .await?;
@@ -210,19 +211,44 @@ pub async fn login(
         let Some(ref secret) = totp_secret else {
             return Err(AppError::Internal("2FA enabled without secret".to_string()));
         };
-        match req.totp_code.as_deref() {
-            None => {
-                return Err(AppError::TotpRequired(
-                    "2FA authenticator code required".to_string(),
-                ));
+        check_rate_limit(&state.redis, "totp_login", &user.id.to_string(), 5, 300).await?;
+
+        let maybe_recovery = req.recovery_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let maybe_totp = req.totp_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(rc) = maybe_recovery {
+            let rc_hash = hash_token(&rc.to_ascii_uppercase());
+            if !recovery_hashes.contains(&rc_hash) {
+                tracing::warn!(username = %username, ip = %client_ip, "Failed login attempt (bad 2FA recovery code)");
+                return Err(AppError::Unauthorized("Invalid 2FA recovery code".to_string()));
             }
-            Some(code) if !verify_totp_code(secret, code) => {
+            sqlx::query(
+                "UPDATE users SET totp_recovery_hashes = array_remove(totp_recovery_hashes, $2) WHERE id = $1",
+            )
+            .bind(user.id)
+            .bind(&rc_hash)
+            .execute(&state.db)
+            .await?;
+        } else if let Some(code) = maybe_totp {
+            let rc_hash = hash_token(&code.to_ascii_uppercase());
+            if recovery_hashes.contains(&rc_hash) {
+                sqlx::query(
+                    "UPDATE users SET totp_recovery_hashes = array_remove(totp_recovery_hashes, $2) WHERE id = $1",
+                )
+                .bind(user.id)
+                .bind(&rc_hash)
+                .execute(&state.db)
+                .await?;
+            } else if !verify_totp_code(secret, code) {
                 tracing::warn!(username = %username, ip = %client_ip, "Failed login attempt (bad 2FA code)");
                 return Err(AppError::Unauthorized(
                     "Invalid 2FA authenticator code".to_string(),
                 ));
             }
-            Some(_) => {}
+        } else {
+            return Err(AppError::TotpRequired(
+                "2FA authenticator code required".to_string(),
+            ));
         }
     }
 
@@ -338,16 +364,29 @@ pub async fn refresh(
 
     #[derive(sqlx::FromRow)]
     struct RefreshRow {
-        id: Uuid,
         user_id: Uuid,
         device_id: Uuid,
+        was_revoked: bool,
+        is_expired: bool,
     }
 
+    // Atomic single-query rotation + reuse detection
     let row = sqlx::query_as::<_, RefreshRow>(
         r#"
-        SELECT id, user_id, device_id
-        FROM refresh_tokens
-        WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+        WITH tok AS (
+            SELECT id, user_id, device_id,
+                   (revoked_at IS NOT NULL) AS was_revoked,
+                   (expires_at <= now()) AS is_expired
+            FROM refresh_tokens
+            WHERE token_hash = $1
+            FOR UPDATE
+        ),
+        mark AS (
+            UPDATE refresh_tokens
+            SET revoked_at = now()
+            WHERE id IN (SELECT id FROM tok WHERE NOT was_revoked AND NOT is_expired)
+        )
+        SELECT user_id, device_id, was_revoked, is_expired FROM tok
         "#,
     )
     .bind(&token_hash)
@@ -355,10 +394,24 @@ pub async fn refresh(
     .await?
     .ok_or_else(|| AppError::Unauthorized("Invalid or expired refresh token".to_string()))?;
 
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1")
-        .bind(row.id)
-        .execute(&state.db)
-        .await?;
+    if row.was_revoked {
+        // Refresh token reuse detected -> revoke entire device session immediately
+        tracing::warn!(user_id = %row.user_id, device_id = %row.device_id, "Refresh token reuse detected; revoking device session");
+        let _ = sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(row.device_id)
+            .execute(&state.db)
+            .await;
+        state.ws_registry.revoke_device(row.user_id, row.device_id);
+        return Err(AppError::Unauthorized(
+            "Refresh token reuse detected; session revoked".to_string(),
+        ));
+    }
+
+    if row.is_expired {
+        return Err(AppError::Unauthorized(
+            "Invalid or expired refresh token".to_string(),
+        ));
+    }
 
     let user = sqlx::query_as::<_, User>(
         "SELECT id, username, display_name, password_hash, avatar_url, created_at FROM users WHERE id = $1",
@@ -651,8 +704,18 @@ pub async fn totp_setup(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> AppResult<Json<serde_json::Value>> {
+    let enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+        .bind(auth.user_id)
+        .fetch_one(&state.db)
+        .await?;
+    if enabled {
+        return Err(AppError::Conflict(
+            "2FA is already enabled; disable it first before setting up a new secret".to_string(),
+        ));
+    }
+
     let secret = generate_totp_secret();
-    sqlx::query("UPDATE users SET totp_secret = $2, totp_enabled = false WHERE id = $1")
+    sqlx::query("UPDATE users SET totp_secret = $2 WHERE id = $1 AND totp_enabled = false")
         .bind(auth.user_id)
         .bind(&secret)
         .execute(&state.db)
@@ -674,6 +737,8 @@ pub async fn totp_verify(
     auth: AuthContext,
     Json(req): Json<TotpCodeRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    check_rate_limit(&state.redis, "totp_verify", &auth.user_id.to_string(), 5, 300).await?;
+
     let secret: Option<String> =
         sqlx::query_scalar("SELECT totp_secret FROM users WHERE id = $1")
             .bind(auth.user_id)
@@ -688,12 +753,20 @@ pub async fn totp_verify(
         return Err(AppError::Validation("Invalid 2FA code".to_string()));
     }
 
-    sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
+    let (plain_codes, hashed_codes) = generate_recovery_codes();
+    sqlx::query(
+        "UPDATE users SET totp_enabled = true, totp_recovery_hashes = $2 WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .bind(&hashed_codes)
+    .execute(&state.db)
+    .await?;
 
-    Ok(Json(serde_json::json!({ "ok": true, "totp_enabled": true })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "totp_enabled": true,
+        "recovery_codes": plain_codes
+    })))
 }
 
 pub async fn totp_disable(
@@ -701,6 +774,8 @@ pub async fn totp_disable(
     auth: AuthContext,
     Json(req): Json<TotpDisableRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    check_rate_limit(&state.redis, "totp_disable", &auth.user_id.to_string(), 5, 300).await?;
+
     let (password_hash, totp_secret, totp_enabled): (String, Option<String>, bool) =
         sqlx::query_as("SELECT password_hash, totp_secret, totp_enabled FROM users WHERE id = $1")
             .bind(auth.user_id)
@@ -719,10 +794,12 @@ pub async fn totp_disable(
         }
     }
 
-    sqlx::query("UPDATE users SET totp_enabled = false, totp_secret = NULL WHERE id = $1")
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET totp_enabled = false, totp_secret = NULL, totp_recovery_hashes = '{}' WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .execute(&state.db)
+    .await?;
 
     Ok(Json(serde_json::json!({ "ok": true, "totp_enabled": false })))
 }

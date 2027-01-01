@@ -182,6 +182,12 @@ pub enum ClientFrame {
         group_id: Option<Uuid>,
         color: Option<String>,
     },
+    #[serde(rename = "ludo.ready")]
+    LudoReady {
+        recipient_user_id: Option<Uuid>,
+        group_id: Option<Uuid>,
+        ready: Option<bool>,
+    },
     #[serde(rename = "ludo.start")]
     LudoStart {
         recipient_user_id: Option<Uuid>,
@@ -385,6 +391,8 @@ pub enum ServerFrame {
         winners: Vec<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         winning_hand: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_deadline_ms: Option<i64>,
     },
     #[serde(rename = "poker.transferred")]
     PokerTransferred {

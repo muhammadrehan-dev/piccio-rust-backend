@@ -290,3 +290,23 @@ pub fn verify_totp_code(secret_b32: &str, code: &str) -> bool {
     }
     false
 }
+
+pub fn generate_recovery_codes() -> (Vec<String>, Vec<String>) {
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    let mut plain = Vec::with_capacity(8);
+    let mut hashes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let mut code = String::with_capacity(9);
+        for i in 0..8 {
+            if i == 4 {
+                code.push('-');
+            }
+            let idx = (rng.next_u32() as usize) % CHARS.len();
+            code.push(CHARS[idx] as char);
+        }
+        hashes.push(hash_token(&code));
+        plain.push(code);
+    }
+    (plain, hashes)
+}

@@ -1,7 +1,7 @@
   # Piccio Backend — Flutter / Android Integration Documentation
 
   - **REST Base URL**: `https://piccio.muhammadrehan-dev.me/api/v1`
-  - **WebSocket URL**: `wss://piccio.muhammadrehan-dev.me/ws?token=<access_token>`
+  - **WebSocket URL**: `wss://piccio.muhammadrehan-dev.me/ws` *(authenticate via `Authorization: Bearer <access_token>` header or `Sec-WebSocket-Protocol: bearer.<access_token>`; `?token=` query params are rejected)*
   - **Health Check**: `GET https://piccio.muhammadrehan-dev.me/health`
 
   All authenticated endpoints require:
@@ -237,9 +237,9 @@
   ## 4. Real-Time WebSocket (`/ws`)
 
   Connect with:
-  `wss://piccio.muhammadrehan-dev.me/ws?token=<access_token>`
-  (or header `Authorization: Bearer <access_token>`).
-  Add `&background=true` when connecting from `FirebaseMessagingService` so the user is **not** marked `online` during background FCM wake-ups.
+  `wss://piccio.muhammadrehan-dev.me/ws`
+  using `Authorization: Bearer <access_token>` header (Android OkHttp) or `Sec-WebSocket-Protocol: bearer.<access_token>` (browser WebSocket). Query-string `?token=` is rejected with `401 Unauthorized`.
+  Add `?background=true` when connecting from `FirebaseMessagingService` so the user is **not** marked `online` during background FCM wake-ups.
 
   On connect, the server automatically flushes any queued offline messages for your `device_id`.
 
@@ -364,7 +364,7 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   REST Chip Transfer: `POST /api/v1/groups/{group_id}/poker/transfer` (Bearer) → `{ "to_user_id": "uuid", "amount": 5000 }` → `{ "ok": true, "from_balance": 15000, "to_balance": 25000 }`.
   Server sends:
   - `poker.hand` *(privately to each player)*: `{ "type": "poker.hand", "group_id": "uuid", "cards": ["Ah", "Kd"] }`
-  - `poker.state` *(broadcast to group)*: `{ "type": "poker.state", "group_id": "uuid", "phase": "waiting|preflop|flop|turn|river|showdown|closed", "pot": 40, "current_bet": 20, "turn_user_id": "uuid", "community": ["Ts","Jh","Qc"], "players": [{ "user_id": "...", "username": "...", "chips": 19980, "bet": 20, "folded": false, "all_in": false, "hole_cards": null }], "winners": [], "winning_hand": null }`
+  - `poker.state` *(broadcast to group)*: `{ "type": "poker.state", "group_id": "uuid", "phase": "waiting|preflop|flop|turn|river|showdown|closed", "pot": 40, "current_bet": 20, "turn_user_id": "uuid", "turn_deadline_ms": 1735689645000, "community": ["Ts","Jh","Qc"], "players": [{ "user_id": "...", "username": "...", "chips": 19980, "bet": 20, "folded": false, "all_in": false, "hole_cards": null }], "winners": [], "winning_hand": null }`
   *(Auto-closes to `phase: "closed", players: []` when the last player leaves or all seated players disconnect; `poker.sync` returns `phase: "closed", players: []` when no table is active.)*
   - `poker.transferred` *(broadcast to group)*: `{ "type": "poker.transferred", "group_id": "uuid", "from_user_id": "uuid", "to_user_id": "uuid", "amount": 5000 }`
 
@@ -383,14 +383,15 @@ To preserve end-to-end encryption, reactions, edits, and deletes are encrypted i
   ```json
   { "type": "ludo.create", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "color": "red | green | yellow | blue (optional)" }
   { "type": "ludo.join", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "color": "red | green | yellow | blue (optional)" }
+  { "type": "ludo.ready", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "ready": true }
   { "type": "ludo.start", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "ludo.roll", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "ludo.move", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null", "token_index": 0 }
   { "type": "ludo.leave", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   { "type": "ludo.sync", "recipient_user_id": "uuid-or-null", "group_id": "uuid-or-null" }
   ```
-  Server broadcasts `ludo.state` (`{ "type": "ludo.state", "group_id": ..., "peer_user_id": ..., "turn_user_id": "uuid", "game": { "phase": "waiting|playing|finished|closed", "players": [{ "user_id", "username", "color": "red|green|yellow|blue", "start_offset", "tokens": [-1,-1,-1,-1] }], "last_dice", "awaiting_move", "winner_user_id" } }`).
-  *(Token values: `-1` = home base, `0..50` = outer track steps from player's `start_offset`, `51..55` = home stretch, `56` = finished.)*
+  Server broadcasts `ludo.state` (`{ "type": "ludo.state", "group_id": ..., "peer_user_id": ..., "turn_user_id": "uuid", "game": { "phase": "waiting|playing|finished|closed", "players": [{ "user_id", "username", "color": "red|green|yellow|blue", "start_offset", "tokens": [-1,-1,-1,-1], "ready": true }], "last_dice", "awaiting_move", "winner_user_id", "turn_deadline_ms" } }`).
+  *(Token values: `-1` = home base, `0..50` = outer track steps from player's `start_offset`, `51..55` = home stretch, `56` = finished. Offline players receive a `HIGH`-priority FCM push `type: "game_turn"` when it becomes their turn in Poker or Ludo.)*
 
   12. **In-Game Drop-In Voice Chat & Simple In-Game Chat**
   ```json

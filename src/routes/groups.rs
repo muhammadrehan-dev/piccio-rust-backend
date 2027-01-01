@@ -554,6 +554,60 @@ pub async fn execute_poker_transfer(
 
     tx.commit().await?;
 
+    // Sync seated stacks in Redis if a poker table exists in waiting/showdown phase
+    if let Ok(mut conn) = state.redis.get().await {
+        let key = format!("poker:group:{group_id}");
+        let raw: Option<String> = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        if let Some(mut table) =
+            raw.and_then(|s| serde_json::from_str::<crate::services::poker_service::PokerTable>(&s).ok())
+        {
+            if matches!(table.phase.as_str(), "waiting" | "showdown") {
+                for p in &mut table.players {
+                    if p.user_id == from_user_id {
+                        p.chips = from_balance;
+                    } else if p.user_id == to_user_id {
+                        p.chips = to_balance;
+                    }
+                }
+                if let Ok(json_str) = serde_json::to_string(&table) {
+                    let _: Result<(), _> = redis::cmd("SET")
+                        .arg(&key)
+                        .arg(json_str)
+                        .arg("EX")
+                        .arg(14400)
+                        .query_async(&mut conn)
+                        .await;
+                }
+                let devs: Vec<(Uuid,)> = sqlx::query_as(
+                    "SELECT d.id FROM group_members gm JOIN devices d ON d.user_id = gm.user_id WHERE gm.group_id = $1",
+                )
+                .bind(group_id)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+                let frame = crate::ws::protocol::ServerFrame::PokerState {
+                    group_id,
+                    phase: table.phase.clone(),
+                    pot: table.pot,
+                    current_bet: table.current_bet,
+                    turn_user_id: table.turn_user_id(),
+                    community: table.community.clone(),
+                    players: table.public_players(),
+                    winners: table.winners.clone(),
+                    winning_hand: table.winning_hand.clone(),
+                    turn_deadline_ms: table.turn_deadline_ms,
+                };
+                for (dev_id,) in devs {
+                    state.ws_registry.send_to_device(dev_id, frame.clone());
+                }
+            }
+        }
+    }
+
     // Broadcast group.updated & notify recipients so balances refresh immediately
     group_service::broadcast_group_updated(&state.db, &state.ws_registry, group_id).await;
     let devices: Vec<(Uuid,)> = sqlx::query_as(

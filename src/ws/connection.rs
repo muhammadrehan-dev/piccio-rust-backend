@@ -82,20 +82,35 @@ async fn broadcast_poker_state(state: &AppState, table: &PokerTable) {
     .await
     .unwrap_or_default();
 
+    let turn_user_id = table.turn_user_id();
     let frame = ServerFrame::PokerState {
         group_id: table.group_id,
         phase: table.phase.clone(),
         pot: table.pot,
         current_bet: table.current_bet,
-        turn_user_id: table.turn_user_id(),
+        turn_user_id,
         community: table.community.clone(),
         players: table.public_players(),
         winners: table.winners.clone(),
         winning_hand: table.winning_hand.clone(),
+        turn_deadline_ms: table.turn_deadline_ms,
     };
 
     for (dev_id,) in devices {
         state.ws_registry.send_to_device(dev_id, frame.clone());
+    }
+
+    if let Some(turn_uid) = turn_user_id {
+        if !state.ws_registry.is_user_online(turn_uid) {
+            let db_clone = state.db.clone();
+            let push_clone = std::sync::Arc::clone(&state.push_service);
+            let gid = table.group_id;
+            tokio::spawn(async move {
+                push_clone
+                    .send_game_turn_wakeup(&db_clone, turn_uid, "poker", Some(gid), None)
+                    .await;
+            });
+        }
     }
 }
 
@@ -417,6 +432,18 @@ fn broadcast_ludo_state(
             },
         );
     }
+    if let Some(turn_uid) = turn_user_id {
+        if turn_uid != sender_user_id && !state.ws_registry.is_user_online(turn_uid) {
+            let db_clone = state.db.clone();
+            let push_clone = std::sync::Arc::clone(&state.push_service);
+            let peer_for_push = if group_id.is_some() { None } else { Some(sender_user_id) };
+            tokio::spawn(async move {
+                push_clone
+                    .send_game_turn_wakeup(&db_clone, turn_uid, "ludo", group_id, peer_for_push)
+                    .await;
+            });
+        }
+    }
 }
 
 fn broadcast_voice_state(
@@ -677,38 +704,49 @@ async fn handle_client_frame(
         }
         ClientFrame::MessageAck {
             message_id,
-            sender_user_id,
-            group_id,
+            sender_user_id: _,
+            group_id: _,
             status,
         } => {
             let status_str = status.as_deref().unwrap_or("delivered");
-            if status_str == "delivered" {
-                message_service::ack_message(&state.db, message_id, auth.device_id).await?;
-                let _ = sqlx::query(
-                    "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()) WHERE message_id = $1",
+            let verified: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "SELECT sender_user_id, group_id FROM message_receipts WHERE message_id = $1 AND recipient_user_id = $2",
+            )
+            .bind(message_id)
+            .bind(auth.user_id)
+            .fetch_optional(&state.db)
+            .await?;
+
+            let verified = match verified {
+                Some(v) => Some(v),
+                None => sqlx::query_as(
+                    "SELECT sender_user_id, group_id FROM offline_messages WHERE id = $1 AND recipient_user_id = $2",
                 )
                 .bind(message_id)
-                .execute(&state.db)
-                .await;
-            } else if status_str == "read" {
-                let _ = sqlx::query(
-                    "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()), read_at = COALESCE(read_at, now()) WHERE message_id = $1",
-                )
-                .bind(message_id)
-                .execute(&state.db)
-                .await;
-            }
-            let target_sender = if let Some(suid) = sender_user_id {
-                Some(suid)
-            } else {
-                sqlx::query_scalar::<_, Uuid>(
-                    "SELECT sender_user_id FROM offline_messages WHERE id = $1",
-                )
-                .bind(message_id)
+                .bind(auth.user_id)
                 .fetch_optional(&state.db)
-                .await?
+                .await?,
             };
-            if let Some(suid) = target_sender {
+
+            if let Some((suid, verified_group_id)) = verified {
+                if status_str == "delivered" {
+                    message_service::ack_message(&state.db, message_id, auth.device_id).await?;
+                    let _ = sqlx::query(
+                        "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()) WHERE message_id = $1 AND user_id = $2",
+                    )
+                    .bind(message_id)
+                    .bind(auth.user_id)
+                    .execute(&state.db)
+                    .await;
+                } else if status_str == "read" {
+                    let _ = sqlx::query(
+                        "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()), read_at = COALESCE(read_at, now()) WHERE message_id = $1 AND user_id = $2",
+                    )
+                    .bind(message_id)
+                    .bind(auth.user_id)
+                    .execute(&state.db)
+                    .await;
+                }
                 message_service::send_or_queue_receipt(
                     &state.db,
                     &state.ws_registry,
@@ -716,7 +754,7 @@ async fn handle_client_frame(
                     auth.user_id,
                     auth.device_id,
                     message_id,
-                    group_id,
+                    verified_group_id,
                     status_str,
                 )
                 .await?;
@@ -724,28 +762,50 @@ async fn handle_client_frame(
         }
         ClientFrame::MessageRead {
             message_ids,
-            sender_user_id,
-            group_id,
+            sender_user_id: _,
+            group_id: _,
         } => {
             for message_id in message_ids {
-                let _ = sqlx::query(
-                    "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()), read_at = COALESCE(read_at, now()) WHERE message_id = $1",
+                let verified: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT sender_user_id, group_id FROM message_receipts WHERE message_id = $1 AND recipient_user_id = $2",
                 )
                 .bind(message_id)
-                .execute(&state.db)
-                .await;
-
-                message_service::send_or_queue_receipt(
-                    &state.db,
-                    &state.ws_registry,
-                    sender_user_id,
-                    auth.user_id,
-                    auth.device_id,
-                    message_id,
-                    group_id,
-                    "read",
-                )
+                .bind(auth.user_id)
+                .fetch_optional(&state.db)
                 .await?;
+
+                let verified = match verified {
+                    Some(v) => Some(v),
+                    None => sqlx::query_as(
+                        "SELECT sender_user_id, group_id FROM offline_messages WHERE id = $1 AND recipient_user_id = $2",
+                    )
+                    .bind(message_id)
+                    .bind(auth.user_id)
+                    .fetch_optional(&state.db)
+                    .await?,
+                };
+
+                if let Some((suid, verified_group_id)) = verified {
+                    let _ = sqlx::query(
+                        "UPDATE group_message_receipts SET delivered_at = COALESCE(delivered_at, now()), read_at = COALESCE(read_at, now()) WHERE message_id = $1 AND user_id = $2",
+                    )
+                    .bind(message_id)
+                    .bind(auth.user_id)
+                    .execute(&state.db)
+                    .await;
+
+                    message_service::send_or_queue_receipt(
+                        &state.db,
+                        &state.ws_registry,
+                        suid,
+                        auth.user_id,
+                        auth.device_id,
+                        message_id,
+                        verified_group_id,
+                        "read",
+                    )
+                    .await?;
+                }
             }
         }
         ClientFrame::PresenceSubscribe { user_ids } => {
@@ -1437,6 +1497,13 @@ async fn handle_client_frame(
             starting_chips: _,
         } => {
             group_service::require_membership(&state.db, group_id, auth.user_id).await?;
+            if let Some(existing) = load_poker_table(state, group_id).await? {
+                if !matches!(existing.phase.as_str(), "closed" | "showdown") {
+                    return Err(crate::error::AppError::Conflict(
+                        "A poker game is already active in this group".to_string(),
+                    ));
+                }
+            }
             let chips = get_member_chips(&state.db, group_id, auth.user_id).await?;
             if chips <= 0 {
                 return Err(crate::error::AppError::Validation(
@@ -1507,18 +1574,14 @@ async fn handle_client_frame(
         ClientFrame::PokerLeave { group_id } => {
             group_service::require_membership(&state.db, group_id, auth.user_id).await?;
             if let Some(mut table) = load_poker_table(state, group_id).await? {
-                if !matches!(table.phase.as_str(), "waiting" | "showdown")
-                    && table.turn_user_id() == Some(auth.user_id)
-                {
-                    let _ = table.apply_action(auth.user_id, "fold", None);
-                }
+                table.remove_player(auth.user_id);
                 sync_table_chips_to_db(&state.db, &table).await?;
-                table.players.retain(|p| p.user_id != auth.user_id);
-                if table.players.is_empty() {
+                if table.phase == "closed" || table.players.is_empty() {
                     del_redis_key(state, &format!("poker:group:{group_id}")).await;
                     table.phase = "closed".to_string();
                     table.pot = 0;
                     table.current_bet = 0;
+                    table.turn_deadline_ms = None;
                     broadcast_poker_state(state, &table).await;
                 } else {
                     save_poker_table(state, &table).await?;
@@ -1547,6 +1610,7 @@ async fn handle_client_frame(
                     players: table.public_players(),
                     winners: table.winners,
                     winning_hand: table.winning_hand,
+                    turn_deadline_ms: table.turn_deadline_ms,
                 });
             } else {
                 let _ = tx.send(ServerFrame::PokerState {
@@ -1559,6 +1623,7 @@ async fn handle_client_frame(
                     players: vec![],
                     winners: vec![],
                     winning_hand: None,
+                    turn_deadline_ms: None,
                 });
             }
         }
@@ -1590,6 +1655,13 @@ async fn handle_client_frame(
         } => {
             let (key, devices) =
                 resolve_room_prefix(state, auth, "chess", recipient_user_id, group_id).await?;
+            if let Some(existing) = load_redis_json::<ChessGame>(state, &key).await? {
+                if matches!(existing.status.as_str(), "waiting" | "active") {
+                    return Err(crate::error::AppError::Conflict(
+                        "A chess game is already active in this chat".to_string(),
+                    ));
+                }
+            }
             if let (Some(gid), Some(inv_uid)) = (group_id, invited_user_id) {
                 group_service::require_membership(&state.db, gid, inv_uid).await?;
             }
@@ -1726,6 +1798,13 @@ async fn handle_client_frame(
         } => {
             let (key, devices) =
                 resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            if let Some(existing) = load_redis_json::<LudoGame>(state, &key).await? {
+                if matches!(existing.phase.as_str(), "waiting" | "playing") {
+                    return Err(crate::error::AppError::Conflict(
+                        "A Ludo game is already active in this chat".to_string(),
+                    ));
+                }
+            }
             let mut game = LudoGame::new(auth.user_id, auth.username.clone(), color.as_deref());
             if let Some(peer_uid) = recipient_user_id {
                 if let Ok(Some(uname)) =
@@ -1758,6 +1837,28 @@ async fn handle_client_frame(
                 .await?
                 .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
             game.join(auth.user_id, auth.username.clone(), color.as_deref())
+                .map_err(crate::error::AppError::Validation)?;
+            save_redis_json(state, &key, &game).await?;
+            broadcast_ludo_state(
+                state,
+                &devices,
+                group_id,
+                recipient_user_id,
+                auth.user_id,
+                &game,
+            );
+        }
+        ClientFrame::LudoReady {
+            recipient_user_id,
+            group_id,
+            ready,
+        } => {
+            let (key, devices) =
+                resolve_room_prefix(state, auth, "ludo", recipient_user_id, group_id).await?;
+            let mut game: LudoGame = load_redis_json(state, &key)
+                .await?
+                .ok_or_else(|| crate::error::AppError::NotFound("No ludo game found".to_string()))?;
+            game.set_ready(auth.user_id, ready.unwrap_or(true))
                 .map_err(crate::error::AppError::Validation)?;
             save_redis_json(state, &key, &game).await?;
             broadcast_ludo_state(
